@@ -420,14 +420,26 @@ def to_yf_hk(code: str) -> str:
     return to_yf_symbol(code, "hk")
 
 
-def _fetch_a_bars(code: str, days: int, audit: AuditContext,
-                  source: str = "auto") -> list[dict[str, Any]]:
-    """A 股行情：默认新浪→东财；也可强制 sina / em（失败不静默换源）。"""
+def _bar_meta(actual_source: str = "", failure_reason: Optional[list[str]] = None,
+              adjust_mode: str = "qfq", source_requested: str = "auto") -> dict[str, Any]:
+    """行情来源元数据：报告只认这里回传的真实来源，不再从审计标题猜测。"""
+    return {
+        "actual_source": actual_source,
+        "failure_reason": failure_reason or [],
+        "adjust_mode": adjust_mode,
+        "source_requested": source_requested,
+        "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _fetch_a_bars_detailed(code: str, days: int, audit: AuditContext,
+                           source: str = "auto") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """A 股 AkShare 行情：sina / em；失败原因显式回传，不静默换源。"""
     digits = "".join(ch for ch in str(code) if ch.isdigit()).zfill(6)
     prefix = "sh" if digits[0] in "69" else "bj" if digits[0] in "48" else "sz"
     source = (source or "auto").strip().lower()
-    if source not in ("auto", "sina", "em", "yfinance"):
-        source = "auto"
+    if source not in ("auto", "sina", "em"):
+        return [], _bar_meta(source_requested=source)
 
     def from_sina() -> list[dict[str, Any]]:
         import akshare as ak  # type: ignore
@@ -453,49 +465,88 @@ def _fetch_a_bars(code: str, days: int, audit: AuditContext,
             raise ValueError("东财 A 股行情返回空数据")
         return df.to_dict("records")
 
-    forced = source in ("sina", "em")
-    if source != "em":
+    forced = source != "auto"
+    failures: list[str] = []
+    attempts = (("sina", from_sina),) if source == "sina" else (
+        (("em", from_em),) if source == "em" else (("sina", from_sina), ("em", from_em)))
+    for name, fn in attempts:
         try:
-            return from_sina()
-        except ImportError:
-            audit.add("AkShare 未安装", "跳过新浪 A 股行情源", "high" if forced else "info")
+            rows = fn()
+            if rows:
+                return rows, _bar_meta(name, failures, "qfq", source)
+            failures.append(f"{name}: 返回空数据")
+        except ImportError as exc:
+            msg = f"{name}: AkShare 未安装（{exc}）"
+            failures.append(msg)
+            audit.add(f"{name} A 股行情跳过", msg, "high" if forced else "info")
         except Exception as exc:  # noqa: BLE001
-            audit.add("新浪 A 股行情失败", str(exc), "high" if forced else "medium")
-        if forced:
-            return []
-    if source != "sina":
-        try:
-            return from_em()
-        except ImportError:
-            audit.add("AkShare 未安装", "跳过东财 A 股行情源", "high" if forced else "info")
-        except Exception as exc:  # noqa: BLE001
-            audit.add("东财 A 股行情失败", str(exc), "high" if forced else "medium")
-    return []
+            msg = f"{name}: {type(exc).__name__}: {exc}"
+            failures.append(msg)
+            audit.add(f"{name} A 股行情失败", str(exc), "high" if forced else "medium")
+    return [], _bar_meta("", failures, "", source)
 
 
-def fetch_bars_default(
+def _fetch_a_bars(code: str, days: int, audit: AuditContext,
+                  source: str = "auto") -> list[dict[str, Any]]:
+    """兼容旧接口：只返回行情行；来源元数据请用 fetch_bars_detailed。"""
+    rows, _ = _fetch_a_bars_detailed(code, days, audit, source)
+    return rows
+
+
+def _fetch_yfinance_bars(code: str, days: int, mkt: str,
+                         audit: AuditContext) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    try:
+        import yfinance as yf  # type: ignore
+
+        ticker = to_yf_symbol(code, mkt)
+        end = datetime.now()
+        start = end - timedelta(days=days)
+        df = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
+        if df is None or df.empty:
+            raise ValueError("yfinance 返回空数据")
+        if isinstance(df.columns, __import__("pandas").MultiIndex):
+            first = [str(c[0]).strip() for c in df.columns]
+            if "Close" in first or "close" in first:
+                df = df.copy()
+                df.columns = [str(c[0]).strip() for c in df.columns]
+        df = df.reset_index()
+        df.columns = [str(c).strip() for c in df.columns]
+        return df.to_dict("records"), _bar_meta("yfinance", [], "auto_adjust", "yfinance")
+    except ImportError:
+        msg = "yfinance: 未安装，请 pip install yfinance"
+        audit.add("yfinance 未安装", "无可用行情源", "high")
+        return [], _bar_meta("", [msg], "", "yfinance")
+    except Exception as exc:  # noqa: BLE001
+        msg = f"yfinance: {type(exc).__name__}: {exc}"
+        audit.add("yfinance 行情失败", str(exc), "high")
+        return [], _bar_meta("", [msg], "", "yfinance")
+
+
+def fetch_bars_detailed(
     code: str, days: int, audit: AuditContext, market: Optional[str] = None,
     quote_source: Optional[str] = None,
-) -> list[dict[str, Any]]:
-    """行情适配：A 股可强制 sina/em/yfinance，默认新浪→东财；港股走东财；yfinance 兜底。"""
+) -> dict[str, Any]:
+    """返回 {"rows", "meta"}；meta 中 actual_source 为真正产出数据的源。"""
     mkt = detect_market(code, market)
     qs = (quote_source or "auto").strip().lower()
     if qs not in ("auto", "sina", "em", "yfinance"):
         qs = "auto"
-    if mkt == "cn":
-        if qs != "yfinance":
-            rows = _fetch_a_bars(code, days, audit, qs)
-            if rows:
-                return rows
-            if qs in ("sina", "em"):
-                return []  # 强制源失败时不静默换源，审计已记录原因
-    else:
-        if qs == "sina":
-            audit.add("行情源不适配", "新浪接口仅用于 A 股，港股按默认源采集", "info")
+    failures: list[str] = []
+
+    if mkt == "cn" and qs in ("auto", "sina", "em"):
+        rows, meta = _fetch_a_bars_detailed(code, days, audit, qs)
+        if rows:
+            return {"rows": rows, "meta": meta}
+        failures.extend(meta.get("failure_reason") or [])
+        if qs in ("sina", "em"):
+            return {"rows": [], "meta": _bar_meta("", failures, "", qs)}
+
+    if mkt == "hk" and qs in ("auto", "em"):
+        if qs == "em":
+            failures.append("em: 东财数据源仅用于 A 股，港股按 AkShare 港股接口采集")
         try:
             import akshare as ak  # type: ignore
 
-            # AkShare 1.20.46+ 将 stock_hk_hist 更名为 stock_hk_hist_em，两个名字都兼容
             hist_fn = getattr(ak, "stock_hk_hist_em", None) or getattr(ak, "stock_hk_hist", None)
             if hist_fn is None:
                 raise AttributeError("AkShare 中找不到港股历史行情接口")
@@ -505,58 +556,59 @@ def fetch_bars_default(
             df = hist_fn(symbol=digits, period="daily", start_date=start, end_date=end, adjust="qfq")
             if df is None or df.empty:
                 raise ValueError("AkShare 返回空数据")
-            return df.to_dict("records")
-        except ImportError:
-            audit.add("AkShare 未安装", "跳过 AkShare 行情源", "info")
+            return {"rows": df.to_dict("records"), "meta": _bar_meta("akshare_hk", failures, "qfq", qs)}
+        except ImportError as exc:
+            msg = f"akshare_hk: 未安装（{exc}）"
+            failures.append(msg)
+            audit.add("AkShare 未安装", "跳过 AkShare 港股行情源", "info")
         except Exception as exc:  # noqa: BLE001
+            msg = f"akshare_hk: {type(exc).__name__}: {exc}"
+            failures.append(msg)
             audit.add("AkShare 行情失败", str(exc), "medium")
 
-    try:
-        import yfinance as yf  # type: ignore
+    if qs in ("auto", "yfinance") or (mkt == "hk" and qs == "em"):
+        rows, meta = _fetch_yfinance_bars(code, days, mkt, audit)
+        if rows:
+            meta["failure_reason"] = failures + (meta.get("failure_reason") or [])
+            return {"rows": rows, "meta": meta}
+        failures.extend(meta.get("failure_reason") or [])
 
-        ticker = to_yf_symbol(code, mkt)
-        # 用显式起止日期，避免 yfinance 对 period="500d" 这类非标准取值静默失败
-        end = datetime.now()
-        start = end - timedelta(days=days)
-        df = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
-        if df is None or df.empty:
-            raise ValueError("yfinance 返回空数据")
-        # 兼容不同 yfinance 版本的 MultiIndex 结构：按列名而非 c[0] 猜测
-        if isinstance(df.columns, __import__("pandas").MultiIndex):
-            first = [str(c[0]).strip() for c in df.columns]
-            if "Close" in first or "close" in first:
-                df = df.copy()
-                df.columns = [str(c[0]).strip() for c in df.columns]
-        df = df.reset_index()
-        df.columns = [str(c).strip() for c in df.columns]
-        return df.to_dict("records")
-    except ImportError:
-        audit.add("yfinance 未安装", "无可用行情源，请 pip install akshare yfinance", "high")
-    except Exception as exc:  # noqa: BLE001
-        audit.add("yfinance 行情失败", str(exc), "high")
-    return []
+    return {"rows": [], "meta": _bar_meta("", failures, "", qs)}
+
+
+def fetch_bars_default(
+    code: str, days: int, audit: AuditContext, market: Optional[str] = None,
+    quote_source: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """兼容旧接口：只返回行情行；来源元数据请用 fetch_bars_detailed。"""
+    return fetch_bars_detailed(code, days, audit, market, quote_source)["rows"]
 
 
 def fetch_consensus_default(
     code: str, audit: AuditContext, market: Optional[str] = None
 ) -> dict[str, Any]:
     mkt = detect_market(code, market)
-    # A 股财报与交易均为 CNY，无需汇率换算；港股为 HKD
-    result: dict[str, Any] = {"trading_currency": "CNY" if mkt == "cn" else "HKD"}
+    default_trading_ccy = "CNY" if mkt == "cn" else "HKD"
+    result: dict[str, Any] = {"trading_currency": default_trading_ccy,
+                              "financial_currency": default_trading_ccy}
     try:
         import yfinance as yf  # type: ignore
 
         ticker = to_yf_symbol(code, mkt)
         info = yf.Ticker(ticker).info or {}
+        trading_ccy = str(info.get("currency") or default_trading_ccy)
+        eps_ccy = str(info.get("financialCurrency") or trading_ccy)
         result.update(
             {
                 "company_name": info.get("shortName", ticker),
                 "trailing_pe": info.get("trailingPE"),
                 "forward_pe": info.get("forwardPE"),
                 "forward_eps": info.get("forwardEps"),
-                "eps_currency": info.get("financialCurrency"),
+                "eps_currency": eps_ccy,
+                "financial_currency": eps_ccy,
+                "trading_currency": trading_ccy,
                 "target_low": info.get("targetLowPrice"),
-                "target_currency": info.get("currency"),
+                "target_currency": trading_ccy,
             }
         )
     except ImportError:
@@ -564,21 +616,24 @@ def fetch_consensus_default(
     except Exception as exc:  # noqa: BLE001
         audit.add("一致预期获取失败", str(exc), "medium")
 
-    # 只在 EPS 币种与交易币种不同时才需要汇率；取不到就留 None
-    eps_ccy = result.get("eps_currency")
-    if eps_ccy and eps_ccy != result["trading_currency"]:
+    # 只在 EPS 币种与交易币种不同时才需要汇率；按实际币种对动态取数
+    eps_ccy = str(result.get("eps_currency") or result["financial_currency"])
+    trading_ccy = str(result["trading_currency"])
+    if eps_ccy and trading_ccy and eps_ccy != trading_ccy:
+        pair = f"{eps_ccy}{trading_ccy}=X"
         try:
             import yfinance as yf  # type: ignore
 
-            fx_df = yf.download("CNYHKD=X", period="5d", progress=False)
+            fx_df = yf.download(pair, period="5d", progress=False)
             if fx_df is None or fx_df.empty:
                 raise ValueError("汇率序列为空")
             last = fx_df["Close"].iloc[-1]
             if hasattr(last, "iloc"):
                 last = last.iloc[0]
             result["fx_to_trading"] = float(last)
+            result["fx_pair"] = pair
         except Exception as exc:  # noqa: BLE001
-            audit.add("CNY/HKD 汇率获取失败", f"{exc}，相关锚点将被跳过", "medium")
+            audit.add(f"{pair} 汇率获取失败", f"{exc}，相关锚点将被跳过", "medium")
     return result
 
 
@@ -600,10 +655,14 @@ def run_pipeline(
     mkt = detect_market(code, market)
     if raw_bars is not None:
         raw = raw_bars
+        bar_source = _bar_meta("injected", [], "caller-supplied", quote_source or "injected")
     elif bars_provider is not None:
         raw = bars_provider(code, days, audit)
+        bar_source = _bar_meta("bars_provider", [], "caller-supplied", quote_source or "provider")
     else:
-        raw = fetch_bars_default(code, days, audit, market=mkt, quote_source=quote_source)
+        detailed = fetch_bars_detailed(code, days, audit, market=mkt, quote_source=quote_source)
+        raw = detailed["rows"]
+        bar_source = detailed["meta"]
     bars = normalize_bars(raw, audit)
     if not bars:
         return {"error": "无可用行情数据", "audit_log": audit.dump()}
@@ -629,6 +688,7 @@ def run_pipeline(
         "consensus_and_fx": {**cons, **aligned},
         "technicals": tech,
         "price_zones": zones,
+        "bar_source": bar_source,
         "audit_log": audit.dump(),
     }
 

@@ -33,10 +33,10 @@ python3 web_app.py --port 8765
 python3 research_full.py --ticker 09992 --html report.html
 python3 research_full.py --ticker 00700 --theme light --html report_light.html
 python3 research_full.py --ticker 09992 --no-cache --json data.json
-python3 research_full.py --self-test                       # 15 项离线回归
+python3 research_full.py --self-test                       # 24 项离线回归
 ```
 
-常用参数：`--ticker`（代码）、`--days`（行情日数，默认 500）、`--demo`、`--html`、`--json`、`--no-cache`、`--theme dark|light|random`、`--llm`、`--llm-backend`、`--llm-api-key`（可选，页面也可直接填）。Web 端勾选「启用 LLM 定性归因」后，DeepSeek / OpenAI 兼容后端会显示 API Key 输入框；Ollama 不需填。
+常用参数：`--ticker`（代码）、`--days`（行情日数，默认 500）、`--demo`、`--html`、`--json`、`--no-cache`、`--as-of YYYY-MM-DD`（历史时点）、`--theme dark|light|random`、`--llm`、`--llm-backend`、`--llm-api-key`（可选，页面也可直接填）。Web 端勾选「启用 LLM 定性归因」后，DeepSeek / OpenAI 兼容后端会显示 API Key 输入框；Ollama 不需填。`POST /api/report` 也支持 `as_of`，格式不正确会返回错误。
 
 ## 页面颜色
 
@@ -52,7 +52,7 @@ python3 research_full.py --self-test                       # 15 项离线回归
 
 ## 第一份报告会看到什么
 
-- 顶部 6 格概览：总市值、TTM PE、FY26E PE、52 周区间、目标价均值、ROE；
+- 顶部 6 格概览：总市值、TTM PE、下一财年预测 PE（标签按最新年度动态推导）、52 周区间、目标价均值、ROE；
 - 12 章正文，含五年趋势图、预期缺口专题、隐含价格矩阵、估值矩阵、券商共识、中期业绩、技术面与风险面板、参考区间、观察清单、审计备忘；
 - 页脚标注数据溯源、生成时间与日线校验根数。
 
@@ -78,3 +78,5 @@ Web 主页顶部有「**自动识别 / 港股 / A股**」三个分段按钮，�
 **A 股口径**：TTM 用最新年度 − 上年同期 Q3 + 本期 Q3（无 Q3 则退 H1）；财报与交易同为 CNY，不做汇率折算，也不提供汇率敏感性表。报告标题标注「A股 · CNY」，估值矩阵列头改为 CNY EPS。
 
 **性能**：A 股三表走东财宽表（约 104 期），年报至 2025、季报至 2026Q3；行情走新浪前复权日线（东财 push2 限流时自动降级），首次约 10–30 秒，缓存命中约 1 秒。
+
+**可复核性**：报告 01 章新增数据完整度、TTM 逐字段口径、Fact/Calculation/Claim 数量与快照哈希；顶部元信息会显示实际行情源、完整度状态与证据哈希。缓存已升级为 v2，旧缓存不会误用。

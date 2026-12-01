@@ -14,10 +14,11 @@
 
 ## 核心口径
 
-- **TTM 滚动**：`最新年度 − 上年同期 H1 + 本期 H1`。示例（09992）：收入 404.17 亿、净利 132.40 亿、毛利率 71.68%。
+- **TTM 滚动**：`最新年度 − 上年同期累计期 + 本期累计期`。逐字段记录 `basis/period/formula/reason`；滚动组件缺失时该字段保持缺失，不回退年度值。示例（09992）：收入 404.17 亿、净利 132.40 亿、毛利率 71.68%。
 - **存量项**：取最新中期末（如 2026-06-30 存货 61.0 亿）。
 - **ROE**：TTM 净利 ÷ 期初期末平均权益，期初取「上年同期中期末」（2025-06-30），而非上年年末。
-- **币种**：财报币种 EPS × 汇率 → 交易币种后再除现价；汇率缺失则跳过锚点，不用默认值。
+- **币种**：按 `financialCurrency → currency` 动态选择 Yahoo 汇率对（如 `CNYHKD=X`、`USDHKD=X`），汇率缺失则跳过锚点，不再写死 CNY/HKD。
+- **来源追踪**：行情适配器显式返回 `actual_source/failure_reason/adjust_mode/fetched_at`；报告显示真实来源，不从审计标题猜测。缓存 v2 加入市场、行情源与 schema 版本，并改为原子写。
 - **价格区间**：C 深度价值（最低） < B 基准 < A 激进（最高）；高于现价的锚点会被过滤并写审计。
 
 ## 口径自证
@@ -60,8 +61,8 @@ AkShare 东方财富 push2 行情接口有 IP 限流，触发时自动降级到 
 ### 字段映射（显式表，映射不上进审计、绝不填 0）
 
 - 利润：`TOTAL_OPERATE_INCOME`→收入，`OPERATE_COST`→成本，`PARENT_NETPROFIT`→归母净利，`BASIC_EPS`→EPS（元）
-- 资产负债：`INVENTORY`→存货，`MONETARYFUNDS`→现金，`TOTAL_PARENT_EQUITY`→归母权益，`TOTAL_EQUITY`→总权益，`ACCOUNTS_RECE/PAYABLE`→应收/应付
-- 现金流：`NETCASH_OPERATE`→经营现金流，`CONSTRUCT_LONG_ASSET`→资本开支
+- 资产负债：`INVENTORY`→存货，`MONETARYFUNDS`→现金，`TOTAL_CURRENT_ASSETS`→流动资产，`TOTAL_CURRENT_LIAB`→流动负债，`TOTAL_PARENT_EQUITY`→归母权益，`TOTAL_EQUITY`→总权益，`ACCOUNTS_RECE/PAYABLE`→应收/应付；有息负债汇总短借、长借、债券、短融、租赁负债与一年内到期非流动负债
+- 现金流：`NETCASH_OPERATE`→经营现金流，`CONSTRUCT_LONG_ASSET`→资本开支；原始正值统一规范为现金流出负值，`FCF = OCF + capex`
 - 毛利：东财宽表无直接毛利字段，用 `收入 − 营业成本` 推导
 
 金额统一「元 → 百万元」（÷1e6），EPS 保持「元」。
@@ -87,3 +88,7 @@ AkShare 东方财富 push2 行情接口有 IP 限流，触发时自动降级到 
 - A 股研报接口不给目标价，券商卡显示「研报未给目标价；见 EPS 均值」，目标价三档仍取 yfinance info。
 - 融资融券与陆股通持股、分部/区域收入、SSSG/二手溢价无可用渠道，保持缺失标注。
 - 长周期行业（基酒/地产/造船）存货周转可超 365 天，报告 05 章会提示需结合存货构成判断，不等同滞销。
+
+## 历史时点（as_of）
+
+CLI 的 `--as-of YYYY-MM-DD` 与 Web API 的 `as_of` 字段会裁剪未来财报期、日线和研报，并移除 yfinance 实时 info 与 `0y/+1y` 一致预期（接口无披露日字段，不能作为历史时点证据）。这是简化 PIT，目标是避免历史报告看到未来数据；它不替代完整逐笔公告日数据库，也不应作为当前估值结论。

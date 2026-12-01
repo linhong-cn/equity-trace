@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime
 import threading
 import time
 import uuid
@@ -166,6 +167,21 @@ class _Args:  # 给 resolve_llm_config 用的轻量参数对象
     llm_base_url: Optional[str] = None
 
 
+def _validate_llm_base_url(value: Any) -> Optional[str]:
+    """避免页面传入的 LLM 端点把本地服务变成任意内网 POST 跳板。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("LLM 端点必须是合法 http/https URL")
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError("非本机 LLM 端点必须使用 https")
+    return text
+
+
 def generate_report(payload: dict[str, Any],
                     progress: Optional[Callable[[int, str], None]] = None) -> dict[str, Any]:
     market = str(payload.get("market") or "auto").strip().lower()
@@ -181,6 +197,12 @@ def generate_report(payload: dict[str, Any],
     days = int(payload.get("days") or 500)
     days = max(30, min(days, 2000))
     demo = bool(payload.get("demo"))
+    as_of = str(payload.get("as_of") or "").strip()[:10] or None
+    if as_of:
+        try:
+            datetime.strptime(as_of, "%Y-%m-%d")
+        except ValueError:
+            return {"ok": False, "error": "as_of 必须为 YYYY-MM-DD"}
 
     llm_cfg = None
     if payload.get("llm"):
@@ -189,14 +211,15 @@ def generate_report(payload: dict[str, Any],
         args.llm_model = payload.get("llm_model") or None
         # 仅随本次请求进入本地服务内存，不落盘、不回显、不写 localStorage
         args.llm_api_key = str(payload.get("llm_api_key") or "").strip() or None
-        args.llm_base_url = payload.get("llm_base_url") or None
+        args.llm_base_url = _validate_llm_base_url(payload.get("llm_base_url"))
         llm_cfg = rf.resolve_llm_config(args)
 
     started = time.time()
     rep = rf.build_full_report(code, days, demo=demo, llm_cfg=llm_cfg,
                                progress=progress, use_cache=not bool(payload.get("no_cache")),
                                market=None if market == "auto" else market,
-                               quote_source=None if quote_source == "auto" else quote_source)
+                               quote_source=None if quote_source == "auto" else quote_source,
+                               as_of=as_of)
     if rep.get("error"):
         return {"ok": False, "error": str(rep["error"])}
 
@@ -219,6 +242,11 @@ def generate_report(payload: dict[str, Any],
         "cache_hit": bool(rep["meta"].get("cache_hit")),
         "elapsed": round(time.time() - started, 1),
         "basis": rep["fundamentals"].get("basis"),
+        "actual_quote_source": str(rep["base"].get("bar_source", {}).get("actual_source") or "—"),
+        "data_quality": str(rep.get("data_quality", {}).get("status") or "—"),
+        "evidence_hash": str(rep.get("evidence", {}).get("raw_snapshot_hash") or "—"),
+        "estimate_labels": rep.get("estimate_labels", {}),
+        "as_of": rep["meta"].get("as_of"),
     }
 
 
@@ -227,6 +255,10 @@ def generate_report(payload: dict[str, Any],
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 JOB_TTL = 1800.0
+MAX_BODY_BYTES = 64 * 1024
+MAX_CONCURRENT_JOBS = 2
+ACTIVE_JOBS = 0
+ACTIVE_JOBS_LOCK = threading.Lock()
 
 
 def _job_pct(step: int) -> int:
@@ -241,6 +273,15 @@ def _run_job(job_id: str, payload: dict[str, Any]) -> None:
             if job is not None:
                 job.update({"stage": label, "step": step, "pct": _job_pct(step)})
 
+    global ACTIVE_JOBS
+    with ACTIVE_JOBS_LOCK:
+        if ACTIVE_JOBS >= MAX_CONCURRENT_JOBS:
+            with JOBS_LOCK:
+                JOBS[job_id].update({"status": "error", "pct": 100, "stage": "排队超限",
+                                     "error": "当前生成任务已满，请稍后再试",
+                                     "finished": time.time()})
+            return
+        ACTIVE_JOBS += 1
     try:
         result = generate_report(payload, progress)
         with JOBS_LOCK:
@@ -251,6 +292,9 @@ def _run_job(job_id: str, payload: dict[str, Any]) -> None:
             JOBS[job_id].update({"status": "error", "pct": 100, "stage": "生成失败",
                                  "error": f"{type(exc).__name__}: {exc}",
                                  "finished": time.time()})
+    finally:
+        with ACTIVE_JOBS_LOCK:
+            ACTIVE_JOBS -= 1
 
 
 def _gc_jobs() -> None:
@@ -627,7 +671,10 @@ async function generate(silent = false) {
       '<span>取数 <b>' + (data.cache_hit ? '缓存' : '实时') + '</b></span>' +
       '<span>耗时 <b>' + data.elapsed + 's</b></span>' +
       '<span>归因 <b>' + esc(data.llm_used ? data.llm_backend : '模板') + '</b></span>' +
-      '<span>审计 <b>' + data.audit_count + '</b> 项</span>';
+      '<span>审计 <b>' + data.audit_count + '</b> 项</span>' +
+      '<span>完整度 <b>' + esc(data.data_quality || '—') + '</b></span>' +
+      '<span>实际行情源 <b>' + esc(data.actual_quote_source || '—') + '</b></span>' +
+      '<span>证据哈希 <b>' + esc(String(data.evidence_hash || '—').slice(0, 20)) + '</b></span>';
     if (!silent) {
       $('progressFill').style.width = '100%';
       $('progressFill').style.background = 'var(--green)';
@@ -716,7 +763,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
             return
         try:
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host") or ""
+            if origin and host:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.netloc and parsed_origin.netloc != host:
+                    self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                    return
             length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_BODY_BYTES:
+                msg = f"请求体大小须在 1~{MAX_BODY_BYTES} 字节内".encode("utf-8")
+                self._send(413, msg, "text/plain; charset=utf-8")
+                return
             payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             _gc_jobs()
             job_id = uuid.uuid4().hex[:12]

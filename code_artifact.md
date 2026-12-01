@@ -832,3 +832,39 @@ python3 web_app.py --port 8765     # 默认 127.0.0.1:8765
 - 修复：按实际年度毛利率序列计算右轴范围（至少 5pp，上下留 18% padding），网格线右侧增加百分比刻度，图注显示真实范围；折线 y 值 clamp 在绘图区内。顺手把净利柱负值时可能出现的负高度改为 0。
 - 自检：在原「图表」项内增加断言，用 24%~26% 样本验证不再出现写死的 30%~85%，右轴为 23.1%~28.1%；15/15 仍全过。
 - 实测：宁德时代报告右轴变为 `17.9%~27.6%`，折线 y 坐标 `[42.9, 160.4, 181.1, 78.7, 43.1]` 分布在绘图区内；Web API 重新生成同样显示自适应范围，容器已重建 healthy。
+
+---
+
+## 19. 按开源审核路线图实施 P0/P1（17:3x 之后）
+
+### 19.1 Git 备份点
+
+- 本轮开发前项目尚无 Git 仓库。新增 `.gitignore`（排除 `.env` / `.cache` / `__pycache__` / `.DS_Store` / `.workbuddy`）后初始化 `main` 分支。
+- 备份提交：`0d06785 backup: snapshot before open-source audit implementation`，共 20 个文件；密钥、缓存、临时文件均未进入提交。
+
+### 19.2 P0：正确性与审计止血
+
+- `A_MAP` / `_canonicalize_a()`：A 股资本开支正值规范为现金流出负值，`FCF = OCF + capex`；补流动资产、流动负债、短借、长借、债券、短融、租赁负债与一年内到期非流动负债。
+- `compute_ttm()`：流量字段逐字段计算 `basis/period/formula/reason`；滚动组件缺失保持 `None`，不再把年度值混入 TTM；存量字段年度回退逐项审计。
+- `build_full_report()`：合并 `core.run_pipeline()` 审计，坏行情行/短样本/区间告警进入第 11 章与 Web 审计计数。
+- 缓存：`CACHE_SCHEMA_VERSION=2`，键加入市场与行情源；临时文件 + fsync + `os.replace`；损坏/旧结构写审计并重采；修复 `date` 对象导致 A 股缓存写入失败的问题。
+- 行情来源：`fetch_bars_detailed()` 返回 `actual_source/failure_reason/adjust_mode/fetched_at`；报告从元数据生成来源文案，不再猜测“限流”。
+- 双源校验：`pass/fail/missing/not_comparable` 四态；审计和表格不再把缺失计为通过。
+- 数据完整度：`data_quality` 三态 `complete/incomplete/insufficient_data`；报告顶部高亮缺失字段，不静默成功。
+- 缺失值：移除研究方向判断中的 `value or 0`；现金转换周期、存货长周期提示、LLM 事实、费用率等均区分缺失与零。
+
+### 19.3 P1：证据链与契约核心项
+
+- `build_evidence()`：产出 `run_id`、原始快照 SHA-256、Fact/Calculation/Claim JSON 包，落盘 `.cache/evidence/<run_id>.json`；报告 01 章显示数量与哈希。
+- `--as-of YYYY-MM-DD`：裁剪未来财报、日线和研报；移除实时 info 与一致预期，简化 PIT。
+- LLM claim 校验：拒绝阿拉伯数字、百分号、货币符号、中文百分比、中文数量词与买卖/仓位建议词。
+- 动态化：汇率对从 `financialCurrency → currency` 生成；预测期标签从最新年度推导为 FY2026E/FY2027E；报告不再写死 FY26E/FY27E。
+- 券商预测：按「机构 × 财年」保留最新报告；评级按财年分组；同花顺一致预期进入 06 章。
+- 风险：加入 VaR/CVaR（95%）、最大回撤持续与修复耗时；估值章节加入方法选择与关键假设说明。
+
+### 19.4 P2 安全与验证
+
+- Web：请求体 64 KB 上限（超限 413）、Origin 校验（跨域 403）、最多 2 个并发任务、LLM 非本机端点必须 HTTPS。
+- 自检从 15/15 扩到 **24/24**；移除恒真断言，错误路径自检不再外网请求。
+- 五组黄金样例：600519、300750、09992、00700、01211 全部通过；A 股 capex 与流动比率正确，港股限流时来源标记正确。
+- Docker 容器重建 healthy；Web API 实测 600519：`data_quality=complete`、`actual_quote_source=sina`、证据哈希与动态 FY 标签正常；HTML 含 TTM 字段口径、证据链与 VaR/CVaR；413/403 安全断言通过。
