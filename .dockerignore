@@ -1,0 +1,12 @@
+.git
+.env
+.workbuddy
+.cache
+docs
+*.md
+full_*.html
+report_*.html
+tmp*
+__pycache__
+*.pyc
+.pytest_cache

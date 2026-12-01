@@ -1,0 +1,17 @@
+# Secrets and local environment
+.env
+.env.*
+
+# Runtime caches and generated artifacts
+.cache/
+__pycache__/
+*.py[cod]
+*.log
+
+# OS / editor files
+.DS_Store
+.idea/
+.vscode/
+
+# WorkBuddy local project data
+.workbuddy/

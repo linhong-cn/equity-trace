@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""本地 Web 应用：输入公司名/代码 → 生成完整投研 HTML 报告
+
+零额外依赖（复用 research_full.py + phase1_quant_pipeline_v2.py + yfinance / akshare）。
+生成过程在后台线程执行，通过 /api/job/<id> 回传**真实阶段进度**，不再是预估动画。
+
+启动：python3 web_app.py [--port 8765]
+访问：http://127.0.0.1:8765
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
+
+import research_full as rf
+
+# 常见港股中文别名（yfinance 搜索不支持中文，故内置）
+ALIASES: dict[str, str] = {
+    "泡泡玛特": "09992", "泡泡玛特国际": "09992", "pop mart": "09992", "popmart": "09992",
+    "腾讯": "00700", "腾讯控股": "00700", "tencent": "00700",
+    "小米": "01810", "小米集团": "01810", "小米集团-w": "01810", "xiaomi": "01810",
+    "阿里巴巴": "09988", "阿里": "09988", "阿里巴巴-w": "09988", "alibaba": "09988",
+    "美团": "03690", "美团-w": "03690", "meituan": "03690",
+    "京东": "09618", "京东集团": "09618", "jd": "09618",
+    "网易": "09999", "网易-s": "09999", "netease": "09999",
+    "快手": "01024", "快手-w": "01024", "kuaishou": "01024",
+    "中芯国际": "00981", "smic": "00981",
+    "比亚迪": "01211", "比亚迪股份": "01211", "byd": "01211",
+    "中国移动": "00941", "china mobile": "00941",
+    "汇丰": "00005", "汇丰控股": "00005", "hsbc": "00005",
+    "友邦": "01299", "友邦保险": "01299", "aia": "01299",
+    "港交所": "00388", "香港交易所": "00388", "hkex": "00388",
+    "安踏": "02020", "安踏体育": "02020", "anta": "02020",
+    "李宁": "02331", "lining": "02331",
+    "农夫山泉": "09633", "nongfu": "09633",
+    "携程": "09961", "trip.com": "09961",
+    "百度": "09888", "百度集团": "09888", "baidu": "09888",
+    "蔚来": "09866", "nio": "09866",
+    "理想汽车": "02015", "理想": "02015", "li auto": "02015",
+    "小鹏": "09868", "小鹏汽车": "09868", "xpeng": "09868",
+    "中国平安": "02318", "平安": "02318", "ping an": "02318",
+    "招商银行": "03968", "cmb": "03968",
+    "建设银行": "00939", "工商银行": "01398", "中国银行": "03988",
+    "中海油": "00883", "中国海洋石油": "00883", "中石油": "00857", "中石化": "00386",
+    "药明生物": "02269", "药明康德": "02359",
+    "百济神州": "06160", "信达生物": "01801",
+    "蒙牛": "02319", "蒙牛乳业": "02319",
+    "华润啤酒": "00291", "青岛啤酒": "00168",
+    "长和": "00001", "长江实业": "01113", "新鸿基地产": "00016", "港铁": "00066",
+}
+
+# A 股别名（沪深京）。两地上市默认返回 A 股；加「港股」后缀可强制切回港股表。
+A_ALIASES: dict[str, str] = {
+    "贵州茅台": "600519", "茅台": "600519", "kweichow moutai": "600519", "moutai": "600519",
+    "五粮液": "000858", "泸州老窖": "000568", "山西汾酒": "600809", "洋河股份": "002304",
+    "宁德时代": "300750", "catl": "300750", "隆基绿能": "601012", "阳光电源": "300274",
+    "比亚迪": "002594", "byd": "002594", "长城汽车": "601633", "上汽集团": "600104",
+    "招商银行": "600036", "中国平安": "601318", "工商银行": "601398", "建设银行": "601939",
+    "中国银行": "601988", "农业银行": "601288", "兴业银行": "601166", "中信银行": "601998",
+    "中芯国际": "688981", "北方华创": "002371", "中微公司": "688012", "寒武纪": "688256",
+    "海光信息": "688041", "韦尔股份": "603501", "立讯精密": "002475", "海康威视": "002415",
+    "美的集团": "000333", "格力电器": "000651", "海尔智家": "600690",
+    "恒瑞医药": "600276", "药明康德": "603259", "迈瑞医疗": "300760", "百济神州": "688235",
+    "片仔癀": "600436", "云南白药": "000538", "同仁堂": "600085",
+    "长江电力": "600900", "中国神华": "601088", "中国石油": "601857", "中国石化": "600028",
+    "中国移动": "600941", "中国电信": "601728", "中国联通": "600050",
+    "中国人寿": "601628", "中国太保": "601601", "新华保险": "601336",
+    "京东方": "000725", "京东方a": "000725", "TCL科技": "000100", "三一重工": "600031",
+    "东方财富": "300059", "中信证券": "600030", "贵州银行": "601916",
+}
+
+
+def resolve_company(name: str, market: str = "auto") -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """返回 (代码, 显示名, 错误)。market=auto|hk|cn；输入中的「港股/A股」后缀优先。"""
+    q = (name or "").strip()
+    if not q:
+        return None, None, "请输入公司名或代码（A 股 6 位 / 港股 5 位）"
+
+    market = (market or "auto").strip().lower()
+    if market not in ("auto", "hk", "cn"):
+        market = "auto"
+    key = q.lower().strip()
+    suffix_hk = "港股" in key or key.endswith(".hk")
+    suffix_cn = "a股" in key or "沪深" in key
+    # 输入里显式写明的市场后缀优先于页面上的市场按钮
+    if suffix_hk:
+        force_hk, force_cn = True, False
+    elif suffix_cn:
+        force_hk, force_cn = False, True
+    else:
+        force_hk, force_cn = market == "hk", market == "cn"
+    clean = q
+    for token in ("港股", "A股", "a股", "沪深", ".HK", ".hk"):
+        clean = clean.replace(token, "")
+    clean = clean.strip()
+    ckey = clean.lower().strip()
+
+    def lookup(table: dict[str, str]) -> Optional[str]:
+        if ckey in table:
+            return table[ckey]
+        for alias, code in table.items():
+            if len(alias) >= 3 and (alias in ckey or ckey in alias):
+                return code
+        return None
+
+    code = None
+    if force_hk:
+        code = lookup(ALIASES)
+    elif force_cn:
+        code = lookup(A_ALIASES)
+    else:
+        code = lookup(A_ALIASES) or lookup(ALIASES)   # 两地上市默认 A 股
+    if code:
+        return code, clean, None
+
+    digits = "".join(ch for ch in clean if ch.isdigit())
+    if digits and not any(ch.isalpha() for ch in clean):
+        if force_hk:
+            if len(digits) <= 5:
+                return digits.zfill(5), clean, None
+            return None, None, "港股代码为 5 位；请切换到 A 股或输入 5 位港股代码"
+        if force_cn:
+            if len(digits) == 6:
+                return digits, clean, None
+            return None, None, "A 股代码为 6 位；请切换到港股或输入 6 位 A 股代码"
+        if len(digits) == 6:
+            return digits, clean, None
+        return digits.zfill(5), clean, None
+
+    try:
+        import yfinance as yf
+        s = yf.Search(clean, max_results=10)
+        quotes = s.quotes or []
+        want_order = (False,) if force_hk else (True,) if force_cn else (True, False)
+        for want_cn in want_order:
+            for item in quotes:
+                sym = str(item.get("symbol") or "").upper()
+                if want_cn and sym.endswith((".SS", ".SZ", ".BJ")):
+                    d = "".join(c for c in sym[:-3] if c.isdigit())
+                    if len(d) == 6:
+                        return d, str(item.get("shortname") or clean), None
+                if not want_cn and sym.endswith(".HK"):
+                    d = "".join(c for c in sym[:-3] if c.isdigit())
+                    if d:
+                        return d.zfill(5), str(item.get("shortname") or clean), None
+    except Exception:  # noqa: BLE001
+        pass
+    return None, None, f"未识别「{q}」；请输入公司名、A 股 6 位代码或港股 5 位代码"
+
+
+class _Args:  # 给 resolve_llm_config 用的轻量参数对象
+    llm = True
+    llm_timeout = 120
+    llm_backend: Optional[str] = None
+    llm_model: Optional[str] = None
+    llm_api_key: Optional[str] = None
+    llm_base_url: Optional[str] = None
+
+
+def generate_report(payload: dict[str, Any],
+                    progress: Optional[Callable[[int, str], None]] = None) -> dict[str, Any]:
+    market = str(payload.get("market") or "auto").strip().lower()
+    if market not in ("auto", "hk", "cn"):
+        market = "auto"
+    quote_source = str(payload.get("quote_source") or "auto").strip().lower()
+    if quote_source not in ("auto", "sina", "em", "yfinance"):
+        quote_source = "auto"
+    code, display, err = resolve_company(str(payload.get("company") or ""), market=market)
+    if err:
+        return {"ok": False, "error": err}
+
+    days = int(payload.get("days") or 500)
+    days = max(30, min(days, 2000))
+    demo = bool(payload.get("demo"))
+
+    llm_cfg = None
+    if payload.get("llm"):
+        args = _Args()
+        args.llm_backend = payload.get("llm_backend") or None
+        args.llm_model = payload.get("llm_model") or None
+        # 仅随本次请求进入本地服务内存，不落盘、不回显、不写 localStorage
+        args.llm_api_key = str(payload.get("llm_api_key") or "").strip() or None
+        args.llm_base_url = payload.get("llm_base_url") or None
+        llm_cfg = rf.resolve_llm_config(args)
+
+    started = time.time()
+    rep = rf.build_full_report(code, days, demo=demo, llm_cfg=llm_cfg,
+                               progress=progress, use_cache=not bool(payload.get("no_cache")),
+                               market=None if market == "auto" else market,
+                               quote_source=None if quote_source == "auto" else quote_source)
+    if rep.get("error"):
+        return {"ok": False, "error": str(rep["error"])}
+
+    report_html = rf.render_full_html(rep, theme=str(payload.get("theme") or "dark"))
+    return {
+        "ok": True,
+        "html": report_html,
+        "code": code,
+        "market": market,
+        "quote_source": quote_source,
+        "display": display,
+        "company": rep["meta"].get("company_name"),
+        "close": rep["base"]["technicals"].get("latest_close"),
+        "bars": rep["base"]["technicals"].get("bars_verified"),
+        "data_mode": rep["meta"].get("data_mode"),
+        "llm_backend": rep["narratives"].get("llm_backend"),
+        "llm_used": rep["narratives"].get("llm_used"),
+        "audit_count": len(rep.get("audit_log", [])),
+        "generated_at": rep["meta"].get("generated_at"),
+        "cache_hit": bool(rep["meta"].get("cache_hit")),
+        "elapsed": round(time.time() - started, 1),
+        "basis": rep["fundamentals"].get("basis"),
+    }
+
+
+# ---------------------------------------------------------------- 任务队列（真实进度）
+
+JOBS: dict[str, dict[str, Any]] = {}
+JOBS_LOCK = threading.Lock()
+JOB_TTL = 1800.0
+
+
+def _job_pct(step: int) -> int:
+    total = max(1, len(rf.STAGES))
+    return min(96, int((step + 1) / total * 96))
+
+
+def _run_job(job_id: str, payload: dict[str, Any]) -> None:
+    def progress(step: int, label: str) -> None:
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job is not None:
+                job.update({"stage": label, "step": step, "pct": _job_pct(step)})
+
+    try:
+        result = generate_report(payload, progress)
+        with JOBS_LOCK:
+            JOBS[job_id].update({"status": "done", "pct": 100, "stage": "生成完成",
+                                 "result": result, "finished": time.time()})
+    except Exception as exc:  # noqa: BLE001
+        with JOBS_LOCK:
+            JOBS[job_id].update({"status": "error", "pct": 100, "stage": "生成失败",
+                                 "error": f"{type(exc).__name__}: {exc}",
+                                 "finished": time.time()})
+
+
+def _gc_jobs() -> None:
+    now = time.time()
+    with JOBS_LOCK:
+        for jid in [k for k, v in JOBS.items()
+                    if v.get("finished") and now - v["finished"] > JOB_TTL]:
+            JOBS.pop(jid, None)
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>个股投研报告生成器</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M8 22V10h4l4 7 4-7h4v12' stroke='%23fff' stroke-width='2.4' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#f5f7fa;--panel:#ffffff;--line:#dfe4ea;--ink:#1f2937;--muted:#6b7280;--blue:#2563eb;--red:#dc2626;--green:#059669;}
+*{box-sizing:border-box;}
+body{margin:0;padding:28px 20px 60px;background:var(--bg);color:var(--ink);
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;}
+.wrap{max-width:1080px;margin:0 auto;}
+header{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:18px;gap:12px;flex-wrap:wrap;}
+h1{font-size:22px;margin:0;}
+header .sub{color:var(--muted);font-size:12px;}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin-bottom:16px;}
+label{display:block;font-size:12px;color:var(--muted);margin:0 0 5px;}
+.row{display:grid;grid-template-columns:1.6fr 1fr 1fr;gap:14px;align-items:end;}
+input,select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:#fff;color:var(--ink);}
+input:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(37,99,235,.12);}
+.chips{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;}
+.chip{border:1px solid var(--line);background:#f8fafc;color:#374151;border-radius:999px;padding:4px 12px;font-size:12px;cursor:pointer;}
+.chip:hover{border-color:var(--blue);color:var(--blue);}
+.market-line{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;}
+.market-label{font-size:12px;color:var(--muted);}
+.segment{display:inline-flex;border:1px solid var(--line);border-radius:999px;padding:3px;background:#f8fafc;gap:2px;}
+.segment button{border:0;background:transparent;color:var(--muted);padding:5px 14px;border-radius:999px;font-size:12px;cursor:pointer;line-height:1;}
+.segment button.on{background:var(--blue);color:#fff;font-weight:600;}
+.segment button:hover:not(.on){color:var(--blue);}
+.market-hint{font-size:11px;color:var(--muted);}
+.opts{display:flex;gap:22px;align-items:center;margin-top:16px;flex-wrap:wrap;}
+.check{display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;}
+.check input{width:auto;}
+.llm-box{display:none;grid-template-columns:1fr 1fr 1.3fr;gap:12px;margin-top:12px;}
+.llm-box.on{display:grid;}
+.llm-box.key-on{grid-template-columns:1fr 1fr 1.15fr 1.35fr;}
+button.primary{background:var(--blue);color:#fff;border:0;border-radius:8px;padding:11px 26px;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;}
+button.primary:disabled{background:#93c5fd;cursor:not-allowed;}
+button.ghost{background:#fff;color:#374151;border:1px solid var(--line);border-radius:8px;padding:7px 14px;font-size:12px;cursor:pointer;}
+button.ghost:hover{border-color:var(--blue);color:var(--blue);}
+.status{margin-top:10px;font-size:12px;color:var(--muted);min-height:18px;white-space:pre-line;}
+.status.err{color:var(--red);}
+.progress{margin-top:14px;display:none;}
+.progress.on{display:block;}
+.progress-track{height:8px;background:#e5e7eb;border-radius:999px;overflow:hidden;}
+.progress-fill{height:100%;width:0;background:linear-gradient(90deg,#2563eb,#38bdf8);border-radius:999px;transition:width .35s ease;}
+.progress-stage{margin-top:7px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:10px;}
+.progress-stage b{color:var(--blue);font-weight:700;}
+.steps{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;}
+.steps i{font-style:normal;font-size:10px;padding:2px 7px;border-radius:999px;background:#eef2f7;color:#94a3b8;}
+.steps i.done{background:#dcfce7;color:#15803d;}
+.steps i.now{background:#dbeafe;color:#1d4ed8;font-weight:700;}
+.meta{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:14px 0 10px;font-size:12px;color:var(--muted);}
+.meta b{color:#111827;}
+iframe{width:100%;height:900px;border:1px solid var(--line);border-radius:10px;background:#0b1120;}
+.actions{display:flex;gap:10px;margin-bottom:12px;}
+.hidden{display:none;}
+.tip{font-size:11px;color:var(--muted);margin-top:8px;line-height:1.6;}
+.tips{margin-top:8px;display:grid;gap:2px;}
+.tips div{font-size:11px;color:var(--muted);line-height:1.55;}
+.head-right{display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+.theme-btn{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border:1px solid var(--line);
+  border-radius:999px;background:var(--panel);color:var(--ink);font-size:12px;line-height:1;cursor:pointer;}
+.theme-btn:hover{border-color:var(--blue);color:var(--blue);}
+.theme-btn .ico{width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;}
+.theme-btn svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;}
+.theme-btn .txt{font-size:11px;color:var(--muted);}
+.theme-btn:hover .txt{color:var(--blue);}
+body.dark .theme-btn{background:#111827;color:#cbd5e1;}
+body.dark{--bg:#0b1120;--panel:#111827;--line:#1f2937;--ink:#e5e7eb;--muted:#94a3b8;
+--blue:#38bdf8;--red:#ef4444;--green:#22c55e;}
+body.dark input,body.dark select{background:#0f172a;color:#e5e7eb;}
+body.dark .chip{background:#0f172a;color:#cbd5e1;}
+body.dark .segment{background:#0f172a;}
+body.dark .segment button{color:#94a3b8;}
+body.dark .segment button.on{background:var(--blue);color:#fff;}
+body.dark .check{color:#cbd5e1;}
+body.dark button.ghost{background:#111827;color:#cbd5e1;}
+body.dark .progress-track{background:#1f2937;}
+body.dark .steps i{background:#1f2937;color:#64748b;}
+body.dark .steps i.done{background:#14532d;color:#86efac;}
+body.dark .steps i.now{background:#1e3a8a;color:#93c5fd;}
+body.dark .meta b{color:#e5e7eb;}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header><h1>个股投研报告生成器</h1><div class="head-right">
+<span class="sub">公司名 → 12 章完整报告 · TTM 口径 · 双源校验</span>
+<button id="theme" class="theme-btn" type="button" title="点击切换页面颜色">
+<span class="ico" id="themeIcon"></span><span class="txt" id="themeText">暗黑</span>
+</button></div></header>
+
+<div class="panel">
+  <div class="market-line">
+    <span class="market-label">市场</span>
+    <div class="segment" id="market" role="group" aria-label="市场选择">
+      <button type="button" data-market="auto" class="on">自动识别</button>
+      <button type="button" data-market="hk">港股</button>
+      <button type="button" data-market="cn">A股</button>
+    </div>
+    <span class="market-hint" id="marketHint">按代码/别名自动判断；两地上市默认 A 股</span>
+  </div>
+  <div class="market-line" id="sourceLine">
+    <span class="market-label">行情源</span>
+    <div class="segment" id="quoteSource" role="group" aria-label="行情源选择">
+      <button type="button" data-source="auto" class="on">自动</button>
+      <button type="button" data-source="sina">新浪</button>
+      <button type="button" data-source="em">东财</button>
+      <button type="button" data-source="yfinance">yfinance</button>
+    </div>
+    <span class="market-hint" id="sourceHint">A 股默认先新浪、失败退东财，再 yfinance 兜底</span>
+  </div>
+  <div class="row">
+    <div><label>公司名 / 股票代码</label><input id="company" placeholder="例如：贵州茅台、泡泡玛特、600519、09992、比亚迪港股" autofocus></div>
+    <div><label>行情天数</label><input id="days" type="number" value="500" min="30" max="2000"></div>
+    <div><label>数据模式</label><select id="mode"><option value="real">真实数据（联网）</option><option value="demo">演示样例（离线）</option></select></div>
+  </div>
+  <div class="chips">
+    <span class="chip" data-name="泡泡玛特" data-market="hk">泡泡玛特</span>
+    <span class="chip" data-name="腾讯" data-market="hk">腾讯</span>
+    <span class="chip" data-name="小米" data-market="hk">小米</span>
+    <span class="chip" data-name="阿里巴巴" data-market="hk">阿里巴巴</span>
+    <span class="chip" data-name="美团" data-market="hk">美团</span>
+    <span class="chip" data-name="中芯国际" data-market="cn">中芯国际(A)</span>
+    <span class="chip" data-name="比亚迪" data-market="cn">比亚迪(A)</span>
+    <span class="chip" data-name="比亚迪港股" data-market="hk">比亚迪港股</span>
+    <span class="chip" data-name="贵州茅台" data-market="cn">贵州茅台</span>
+    <span class="chip" data-name="宁德时代" data-market="cn">宁德时代</span>
+    <span class="chip" data-name="600519" data-market="cn">600519</span>
+  </div>
+  <div class="opts">
+    <label class="check"><input type="checkbox" id="llm"> 启用 LLM 定性归因（可选，默认模板）</label>
+    <label class="check"><input type="checkbox" id="nocache"> 强制刷新（忽略 6 小时缓存）</label>
+  </div>
+  <div class="llm-box" id="llmBox">
+    <div><label>后端</label><select id="backend"><option value="ollama">Ollama（本地）</option><option value="deepseek">DeepSeek（API）</option><option value="openai">OpenAI 兼容</option><option value="auto">自动</option></select></div>
+    <div><label>模型</label><input id="model" placeholder="qwen3.8:27b（Ollama 默认）"></div>
+    <div><label>自定义端点（可选）</label><input id="baseurl" placeholder="http://127.0.0.1:11434"></div>
+    <div id="apiKeyWrap" class="hidden"><label>API Key（仅本地使用）</label><input id="apikey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-... 或留空用服务端环境变量"></div>
+  </div>
+  <button class="primary" id="go">生成报告</button>
+  <div class="progress" id="progress">
+    <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="progress-stage"><span id="progressStage">准备中…</span><span id="progressTime"></span></div>
+    <div class="steps" id="steps"></div>
+  </div>
+  <div class="status" id="status"></div>
+  <div class="tips">
+    <div>支持港股与 A 股：顶部「市场」按钮可选自动识别 / 港股 / A 股。</div>
+    <div>选港股时按 5 位代码与港股别名表解析（HKD），选 A 股时按 6 位代码与沪深京别名表解析（CNY）。</div>
+    <div>自动识别下两地上市默认 A 股，输入「比亚迪港股」等后缀可强制港股（输入后缀优先于按钮）。</div>
+    <div>A 股/自动模式下可选「行情源」：自动（新浪→东财→yfinance）、新浪、东财、yfinance；强制源失败会在审计中标注，不静默换源。</div>
+    <div>财报仍以 AkShare 东财三表为准，不随行情源切换。</div>
+    <div>真实模式首次生成约 10–30 秒（命中缓存约 1 秒），进度条由服务端阶段回调驱动。</div>
+    <div>LLM 归因仅写文字、不产出数字；Ollama 默认模型 qwen3.8:27b（可用环境变量 OLLAMA_MODEL 覆盖）。</div>
+    <div>DeepSeek/OpenAI 兼容后端可直接在页面填 API Key，仅随本次请求发往本地服务内存，不写入报告/缓存/浏览器存储；DeepSeek 服务端已配置默认 Key，页面可留空，鉴权失败请检查本地 .env。OpenAI 留空时用环境变量 OPENAI_API_KEY。</div>
+  </div>
+</div>
+
+<div id="result" class="hidden">
+  <div class="meta" id="meta"></div>
+  <div class="actions">
+    <button class="ghost" id="download">下载 HTML</button>
+    <button class="ghost" id="newtab">新标签打开</button>
+    <button class="ghost" id="print">导出 PDF（打印）</button>
+  </div>
+  <iframe id="frame" title="投研报告预览"></iframe>
+</div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const asLines = s => String(s == null ? '' : s)
+  .replace(/\s*([。！？；])\s*/g, '$1\n')
+  .replace(/\n{2,}/g, '\n')
+  .trim();
+function setStatus(msg, err = false) {
+  $('status').textContent = asLines(msg);
+  $('status').className = err ? 'status err' : 'status';
+}
+let lastHtml = '';
+let stages = [];
+const THEME_ORDER = ['dark', 'light', 'random'];
+const THEME_ICON = {
+  dark: '<svg viewBox="0 0 16 16"><path d="M13.2 10.4A6 6 0 0 1 5.6 2.8a6.2 6.2 0 1 0 7.6 7.6Z"/></svg>',
+  light: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.5 1.5M11.5 11.5 13 13M13 3l-1.5 1.5M4.5 11.5 3 13"/></svg>',
+  random: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.4"/><path d="M8 1.6a6.4 6.4 0 0 1 0 12.8Z" fill="currentColor" stroke="none" opacity=".55"/></svg>'
+};
+const THEME_LABEL = { dark: '暗黑', light: '浅色', random: '随机' };
+let themePref = localStorage.getItem('report_theme') || 'dark';
+if (!THEME_ORDER.includes(themePref)) themePref = 'dark';
+let activeTheme = 'dark';
+const resolveTheme = p => p === 'random' ? (Math.random() < 0.5 ? 'dark' : 'light') : p;
+function applyShell(t) {
+  document.body.classList.toggle('dark', t === 'dark');
+  $('frame').style.background = t === 'dark' ? '#0b1120' : '#f5f7fa';
+}
+function renderThemeBtn() {
+  const next = THEME_ORDER[(THEME_ORDER.indexOf(themePref) + 1) % THEME_ORDER.length];
+  $('themeIcon').innerHTML = THEME_ICON[themePref];
+  $('themeText').textContent = THEME_LABEL[themePref];
+  $('theme').title = `页面颜色：${THEME_LABEL[themePref]}（点击切换到${THEME_LABEL[next]}）`;
+}
+function setTheme(p) {
+  themePref = p;
+  localStorage.setItem('report_theme', p);
+  activeTheme = resolveTheme(p);
+  renderThemeBtn();
+  applyShell(activeTheme);
+}
+renderThemeBtn();
+activeTheme = resolveTheme(themePref);
+applyShell(activeTheme);
+$('theme').onclick = async () => {
+  setTheme(THEME_ORDER[(THEME_ORDER.indexOf(themePref) + 1) % THEME_ORDER.length]);
+  if (lastHtml) await generate(true);
+};
+
+const MARKET_HINT = {
+  auto: '按代码/别名自动判断；两地上市默认 A 股',
+  hk: '强制港股：5 位代码，港股别名表解析（HKD）',
+  cn: '强制 A 股：6 位代码，沪深京别名表解析（CNY）'
+};
+const MARKET_LABEL = { auto: '自动识别', hk: '港股', cn: 'A股' };
+const MARKET_PLACEHOLDER = {
+  auto: '例如：贵州茅台、泡泡玛特、600519、09992、比亚迪港股',
+  hk: '例如：泡泡玛特、腾讯、09992',
+  cn: '例如：贵州茅台、宁德时代、600519'
+};
+const SOURCE_HINT = {
+  auto: 'A 股默认先新浪、失败退东财，再 yfinance 兜底',
+  sina: '强制新浪（AkShare 前复权）；失败会在审计中报错，不静默换源',
+  em: '强制东财（AkShare 前复权）；失败会在审计中报错，不静默换源',
+  yfinance: '跳过 AkShare 行情，直接用 yfinance 前复权日线'
+};
+const SOURCE_LABEL = { auto: '自动', sina: '新浪', em: '东财', yfinance: 'yfinance' };
+let marketPref = localStorage.getItem('report_market') || 'auto';
+if (!MARKET_LABEL[marketPref]) marketPref = 'auto';
+let sourcePref = localStorage.getItem('report_quote_source') || 'auto';
+if (!SOURCE_LABEL[sourcePref]) sourcePref = 'auto';
+function syncSourceVisibility() {
+  $('sourceLine').classList.toggle('hidden', marketPref === 'hk');
+}
+function setQuoteSource(s, save = true) {
+  if (!SOURCE_LABEL[s]) s = 'auto';
+  sourcePref = s;
+  if (save) localStorage.setItem('report_quote_source', s);
+  document.querySelectorAll('#quoteSource button').forEach(b => b.classList.toggle('on', b.dataset.source === s));
+  $('sourceHint').textContent = SOURCE_HINT[s];
+}
+function setMarket(m, save = true) {
+  if (!MARKET_LABEL[m]) m = 'auto';
+  marketPref = m;
+  if (save) localStorage.setItem('report_market', m);
+  document.querySelectorAll('#market button').forEach(b => b.classList.toggle('on', b.dataset.market === m));
+  $('marketHint').textContent = MARKET_HINT[m];
+  $('company').placeholder = MARKET_PLACEHOLDER[m];
+  syncSourceVisibility();
+}
+setQuoteSource(sourcePref, false);
+setMarket(marketPref, false);
+document.querySelectorAll('#market button').forEach(b => b.onclick = () => setMarket(b.dataset.market));
+document.querySelectorAll('#quoteSource button').forEach(b => b.onclick = () => setQuoteSource(b.dataset.source));
+document.querySelectorAll('.chip').forEach(c => c.onclick = () => {
+  $('company').value = c.dataset.name;
+  setMarket(c.dataset.market || 'auto');
+  $('company').focus();
+});
+const BACKEND_HINT = {
+  ollama: { model: 'qwen3.8:27b（Ollama 默认）', base: 'http://127.0.0.1:11434', key: false, keyHolder: '无需填写' },
+  deepseek: { model: 'deepseek-chat（默认）', base: 'https://api.deepseek.com/v1', key: true, keyHolder: '留空用服务端默认 Key（失败请检查 .env）' },
+  openai: { model: 'gpt-4o-mini（默认）', base: 'https://api.openai.com/v1', key: true, keyHolder: 'sk-...（或留空用环境变量）' },
+  auto: { model: '留空按后端默认', base: '留空按后端默认', key: true, keyHolder: '留空用服务端默认 Key' }
+};
+function syncBackendUI() {
+  const hint = BACKEND_HINT[$('backend').value] || BACKEND_HINT.auto;
+  $('apiKeyWrap').classList.toggle('hidden', !hint.key);
+  $('llmBox').classList.toggle('key-on', hint.key);
+  $('model').placeholder = hint.model;
+  $('baseurl').placeholder = hint.base;
+  $('apikey').placeholder = hint.keyHolder;
+}
+$('backend').onchange = syncBackendUI;
+syncBackendUI();
+$('llm').onchange = () => $('llmBox').classList.toggle('on', $('llm').checked);
+
+async function api(path, body) {
+  const res = await fetch(path, body ? {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  } : undefined);
+  return res.json();
+}
+
+function renderSteps(active) {
+  $('steps').innerHTML = stages.map((s, i) =>
+    '<i class="' + (i < active ? 'done' : i === active ? 'now' : '') + '">' + esc(s) + '</i>').join('');
+}
+
+function setProgress(pct, label) {
+  $('progressFill').style.width = pct + '%';
+  $('progressStage').innerHTML = '<b>' + pct + '%</b> · ' + esc(label);
+}
+
+async function generate(silent = false) {
+  const company = $('company').value.trim();
+  if (!company) { if (!silent) setStatus('请输入公司名或代码。', true); return; }
+  const btn = $('go'); if (!silent) btn.disabled = true;
+  if (!silent) {
+    setStatus('');
+    $('result').classList.add('hidden');
+    $('progress').classList.add('on');
+    $('progressFill').style.background = '';
+    $('progressFill').style.width = '0%';
+    $('progressStage').textContent = '正在创建任务…';
+    $('steps').innerHTML = '';
+  }
+  const t0 = Date.now();
+  const timer = silent ? null : setInterval(() => {
+    $('progressTime').textContent = ((Date.now() - t0) / 1000).toFixed(1) + 's';
+  }, 100);
+
+  try {
+    const start = await api('/api/report', {
+      company, market: marketPref,
+      quote_source: marketPref === 'hk' ? 'auto' : sourcePref,
+      days: Number($('days').value) || 500,
+      demo: $('mode').value === 'demo',
+      no_cache: $('nocache').checked,
+      llm: $('llm').checked,
+      llm_backend: $('backend').value,
+      llm_model: $('model').value.trim(),
+      llm_api_key: $('apikey').value.trim(),
+      llm_base_url: $('baseurl').value.trim(),
+      theme: activeTheme
+    });
+    if (!start.job_id) throw new Error(start.error || '任务创建失败');
+
+    let data = null;
+    for (;;) {
+      await sleep(300);
+      const st = await api('/api/job/' + start.job_id);
+      if (!silent && st.stages) { stages = st.stages; renderSteps(st.step || 0); }
+      if (st.status === 'running') { if (!silent) setProgress(st.pct || 0, st.stage || '处理中…'); continue; }
+      if (st.status === 'error') throw new Error(st.error || '生成失败');
+      data = st.result;
+      break;
+    }
+    if (!data || !data.ok) throw new Error((data && data.error) || '生成失败');
+
+    lastHtml = data.html;
+    $('frame').srcdoc = data.html;
+    if (!silent) $('meta').innerHTML =
+      '<span>公司 <b>' + esc(data.company || data.display) + '</b></span>' +
+      '<span>代码 <b>' + esc(data.code) + '</b></span>' +
+      '<span>市场 <b>' + esc(MARKET_LABEL[data.market] || '自动识别') + '</b></span>' +
+      '<span>行情源 <b>' + esc(SOURCE_LABEL[data.quote_source] || '自动') + '</b></span>' +
+      '<span>收盘 <b>' + (data.close == null ? '—' : data.close) + '</b></span>' +
+      '<span>日线 <b>' + data.bars + '</b> 根</span>' +
+      '<span>口径 <b>TTM</b></span>' +
+      '<span>取数 <b>' + (data.cache_hit ? '缓存' : '实时') + '</b></span>' +
+      '<span>耗时 <b>' + data.elapsed + 's</b></span>' +
+      '<span>归因 <b>' + esc(data.llm_used ? data.llm_backend : '模板') + '</b></span>' +
+      '<span>审计 <b>' + data.audit_count + '</b> 项</span>';
+    if (!silent) {
+      $('progressFill').style.width = '100%';
+      $('progressFill').style.background = 'var(--green)';
+      $('progressStage').innerHTML = '<b>100%</b> · 生成完成';
+      $('result').classList.remove('hidden');
+      setStatus('生成完成，耗时 ' + data.elapsed + ' 秒。');
+    }
+  } catch (e) {
+    if (silent) setStatus('主题切换失败：' + e.message, true);
+    else {
+      $('progressFill').style.background = 'var(--red)';
+      $('progressStage').innerHTML = '<b>—</b> · 已中止';
+      setStatus('生成失败：' + e.message, true);
+    }
+  } finally {
+    if (timer) clearInterval(timer);
+    if (!silent) btn.disabled = false;
+  }
+}
+$('go').onclick = () => generate(false);
+
+$('download').onclick = () => {
+  if (!lastHtml) return;
+  const blob = new Blob([lastHtml], {type:'text/html;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url;
+  a.download = 'report_' + ($('company').value.trim().replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g,'_') || 'stock') + '.html';
+  a.click(); URL.revokeObjectURL(url);
+};
+$('newtab').onclick = () => {
+  if (!lastHtml) return;
+  const w = window.open('', '_blank');
+  if (w) w.document.write(lastHtml);
+};
+$('print').onclick = () => {
+  const f = $('frame');
+  if (f && f.contentWindow) { f.contentWindow.focus(); f.contentWindow.print(); }
+};
+$('company').addEventListener('keydown', e => { if (e.key === 'Enter') $('go').click(); });
+</script>
+</body>
+</html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        print(f"[web] {fmt % args}", file=sys.stderr)
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj: dict[str, Any]) -> None:
+        self._send(200, json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/health":
+            self._send(200, b'{"ok":true}', "application/json; charset=utf-8")
+        elif path.startswith("/api/job/"):
+            job_id = path.rsplit("/", 1)[-1]
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                snapshot = None if job is None else {
+                    k: v for k, v in job.items() if k in
+                    ("status", "pct", "stage", "step", "error", "result")
+                }
+            if snapshot is None:
+                self._json({"status": "error", "error": "任务不存在或已过期"})
+            else:
+                snapshot["stages"] = list(rf.STAGES)
+                self._json(snapshot)
+        else:
+            self._send(404, b"Not Found", "text/plain; charset=utf-8")
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        if path != "/api/report":
+            self._send(404, b"Not Found", "text/plain; charset=utf-8")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            _gc_jobs()
+            job_id = uuid.uuid4().hex[:12]
+            with JOBS_LOCK:
+                JOBS[job_id] = {"status": "running", "pct": 0, "stage": "准备中", "step": 0}
+            threading.Thread(target=_run_job, args=(job_id, payload), daemon=True).start()
+            self._json({"job_id": job_id})
+        except Exception as exc:  # noqa: BLE001
+            self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="本地个股投研报告 Web 应用")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--host", default="127.0.0.1")
+    a = p.parse_args()
+    server = ThreadingHTTPServer((a.host, a.port), Handler)
+    print(f"本地应用已启动：http://{a.host}:{a.port}", flush=True)
+    print("按 Ctrl+C 停止", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

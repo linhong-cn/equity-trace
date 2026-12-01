@@ -1,0 +1,18 @@
+services:
+  research-report:
+    build: .
+    image: hk-research-report:latest
+    container_name: hk-research-report
+    stop_grace_period: 3s
+    ports:
+      - "${PORT:-8765}:8765"
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONUNBUFFERED=1
+      # 明文只放在本地 .env（已加入 .dockerignore），不写进镜像/代码/报告
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    volumes:
+      # 6 小时数据缓存落盘，容器重建后仍可命中
+      - ./.cache:/app/.cache
+    restart: unless-stopped
