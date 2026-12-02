@@ -428,7 +428,7 @@ def _bar_meta(actual_source: str = "", failure_reason: Optional[list[str]] = Non
         "failure_reason": failure_reason or [],
         "adjust_mode": adjust_mode,
         "source_requested": source_requested,
-        "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "fetched_at": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
     }
 
 

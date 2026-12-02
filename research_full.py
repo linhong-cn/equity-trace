@@ -40,7 +40,7 @@ import sys
 import tempfile
 import time
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import phase1_quant_pipeline_v2 as core
@@ -2061,7 +2061,7 @@ def build_full_report(
             **base["meta"],
             "market": mkt,
             "quote_source": (quote_source or "auto").strip().lower(),
-            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "generated_at": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M 北京时间"),
             "report_type": "完整版投研报告 · 12 章",
             "data_mode": "演示样例" if demo else "真实数据",
             "cache_hit": bool(bundle),
@@ -2087,7 +2087,7 @@ def build_full_report(
             "schema_version": CACHE_SCHEMA_VERSION, "market": mkt,
             "base": base, "ak": ak, "yf": yf, "brokers": brokers, "bars": raw_bars,
             "audit_items": collect_audits,
-            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
         })
     tick(7)
     return rep
