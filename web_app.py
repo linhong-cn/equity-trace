@@ -406,7 +406,8 @@ body.dark .meta b{color:#e5e7eb;}
 <body>
 <div class="wrap">
 <header><h1>个股投研报告生成器</h1><div class="head-right">
-<span class="sub">公司名 → 12 章完整报告 · TTM 口径 · 双源校验</span>
+<span class="sub">公司名 → 12 章完整报告 · TTM 口径 · 双源校验<br>
+<b style="color:var(--gold,#f59e0b)">仅供研究，不构成投资建议或推荐</b></span>
 <button id="theme" class="theme-btn" type="button" title="点击切换页面颜色">
 <span class="ico" id="themeIcon"></span><span class="txt" id="themeText">暗黑</span>
 </button></div></header>

@@ -2710,6 +2710,16 @@ details.evidence[open] > summary::before{content:"▾ ";}
 .evidence-cell .ev-v{font-family:ui-monospace,monospace;font-size:10px;word-break:break-all;}
 .evidence table{font-size:11px;}
 td.hl{background:#0c2f3f;font-weight:700;color:var(--blue);}
+.disclaimer{margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);
+border-left:3px solid var(--gold);border-radius:8px;background:var(--panel2);
+color:var(--ink);font-size:11.5px;line-height:1.6;}
+.author-card{margin-top:26px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;
+background:var(--panel2);}
+.author-title{font-size:12px;font-weight:700;color:var(--ink);margin-bottom:9px;}
+.author-links{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:11px;}
+.author-links a{color:var(--blue);text-decoration:none;border-bottom:1px dotted var(--blue);}
+.author-links a:hover{opacity:.75;}
+.author-static{color:var(--muted);}
 footer{text-align:center;color:var(--muted);font-size:11px;margin-top:30px;padding-top:16px;
 border-top:1px solid var(--line);}
 @media(max-width:860px){.strip{grid-template-columns:repeat(3,1fr);}
@@ -2724,6 +2734,10 @@ border-top:1px solid var(--line);}
  details.evidence{display:none;}
  .card p,td,th,.audit .ttl{color:#1f2937;}
  .kv .k,.cap,.note,.audit .det,.audit .code,footer,.strip .k{color:#4b5563;}
+ .disclaimer{background:#f8fafc;border-color:#d1d5db;border-left-color:#b45309;color:#1f2937;}
+ .author-card{background:#f8fafc;border-color:#d1d5db;}
+ .author-title{color:#111;}.author-links a{color:#1d4ed8;border-color:#1d4ed8;}
+ .author-static{color:#4b5563;}
  th{background:#f3f4f6;color:#374151;}
  td,th{border-color:#e5e7eb;}
  h2{break-after:avoid;border-color:#d1d5db;}
@@ -2882,6 +2896,10 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                    f'ⓘ 数据完整度门禁：{esc(q_label)}；'
                    f'缺失字段 {esc("、".join(q_missing) if q_missing else "见审计")}。'
                    '相关比率保持缺失，不按 0 处理，不据此给出估值结论。</div>')
+
+    out.append('<div class="disclaimer">研究用途声明：本报告仅用于专业研究与信息交流，'
+               '不构成任何投资建议、投资推荐、买卖要约或仓位指引，'
+               '不得作为独立投资决策依据。市场有风险，决策需自负。</div>')
 
     out.append(f'<div class="hero"><h1>{esc(str(meta.get("company_name", "")))} '
                f'<span class="sub">{esc(str(meta.get("ticker", "")))} · {mkt_name}'
@@ -3534,6 +3552,16 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         out.append(f'<div class="audit sev-{esc(sev)}"><span class="code">{esc(a.get("code", ""))}</span>'
                    f'<span><span class="ttl">[{esc(sev.upper())}] {esc(a.get("title", ""))}</span>'
                    f'<div class="det">{esc(a.get("detail", ""))}</div></span></div>')
+
+    # ---- 关于作者 / 出处
+    out.append('<div class="author-card">'
+               '<div class="author-title">关于作者 · Author &amp; Sources</div>'
+               '<div class="author-links">'
+               '<a href="https://space.bilibili.com/1064646720" target="_blank" rel="noopener noreferrer">B站 · 深圳砖工</a>'
+               '<a href="https://www.zhihu.com/people/szbrickworker" target="_blank" rel="noopener noreferrer">知乎 · 深圳砖工</a>'
+               '<a href="https://github.com/linhong-cn" target="_blank" rel="noopener noreferrer">GitHub · Brick Worker</a>'
+               '<span class="author-static">微信公众号 · 深圳砖工（sz_brickwork）</span>'
+               '</div></div>')
 
     out.append('<footer>' + esc(str(meta.get("company_name", ""))) + '（'
                + esc(str(meta.get("ticker", ""))) + '）完整投研报告 · 仅供专业研究交流使用 · '
