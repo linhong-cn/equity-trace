@@ -83,11 +83,33 @@ A_ALIASES: dict[str, str] = {
 }
 
 
-def resolve_company(name: str, market: str = "auto") -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """返回 (代码, 显示名, 错误)。market=auto|hk|cn；输入中的「港股/A股」后缀优先。"""
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _is_local_origin(origin):
+    if not origin: return True
+    if origin == "null": return False
+    try:
+        return (urlparse(origin).hostname or "").lower() in LOCAL_HOSTS
+    except Exception:
+        return False
+
+
+def _cand(code: str, name: str, mkt: str) -> dict[str, str]:
+    return {"code": code, "name": name, "market": mkt}
+
+
+def resolve_company_ex(name: str, market: str = "auto") -> dict[str, Any]:
+    """消歧版解析器：返回 {code, display, error, candidates, ambiguous}。
+
+    精确别名 > 唯一别名 > 候选列表。绝不在一个宽泛子串（如「中国」「银行」）
+    命中后静默返回第一只股票——那会生成一份完全自洽但看错公司的报告。
+    """
     q = (name or "").strip()
+    empty = {"code": None, "display": None, "error": None, "candidates": [], "ambiguous": False}
     if not q:
-        return None, None, "请输入公司名或代码（A 股 6 位 / 港股 5 位）"
+        empty["error"] = "请输入公司名或代码（A 股 6 位 / 港股 5 位）"
+        return empty
 
     market = (market or "auto").strip().lower()
     if market not in ("auto", "hk", "cn"):
@@ -95,7 +117,6 @@ def resolve_company(name: str, market: str = "auto") -> tuple[Optional[str], Opt
     key = q.lower().strip()
     suffix_hk = "港股" in key or key.endswith(".hk")
     suffix_cn = "a股" in key or "沪深" in key
-    # 输入里显式写明的市场后缀优先于页面上的市场按钮
     if suffix_hk:
         force_hk, force_cn = True, False
     elif suffix_cn:
@@ -108,57 +129,103 @@ def resolve_company(name: str, market: str = "auto") -> tuple[Optional[str], Opt
     clean = clean.strip()
     ckey = clean.lower().strip()
 
-    def lookup(table: dict[str, str]) -> Optional[str]:
+    def exact(table: dict[str, str], mkt: str) -> Optional[dict[str, str]]:
         if ckey in table:
-            return table[ckey]
-        for alias, code in table.items():
-            if len(alias) >= 3 and (alias in ckey or ckey in alias):
-                return code
+            return _cand(table[ckey], clean, mkt)
         return None
 
-    code = None
-    if force_hk:
-        code = lookup(ALIASES)
-    elif force_cn:
-        code = lookup(A_ALIASES)
-    else:
-        code = lookup(A_ALIASES) or lookup(ALIASES)   # 两地上市默认 A 股
-    if code:
-        return code, clean, None
+    def substr(table: dict[str, str], mkt: str) -> list[dict[str, str]]:
+        hits = []
+        for alias, code in table.items():
+            if len(alias) >= 3 and (alias in ckey or ckey in alias):
+                hits.append(_cand(code, alias, mkt))
+        return hits
 
+    def unique_or_ambiguous(hits: list[dict[str, str]], label: str) -> Optional[dict[str, Any]]:
+        distinct: dict[str, dict[str, str]] = {}
+        for h in hits:
+            distinct.setdefault(h["code"], h)
+        if len(distinct) == 1:
+            return {"code": next(iter(distinct.values()))["code"],
+                    "display": clean, "error": None,
+                    "candidates": [], "ambiguous": False}
+        if len(distinct) > 1:
+            out = dict(empty)
+            out["error"] = f"「{q}」{label}匹配 {len(distinct)} 个标的，请点选后再生成："
+            out["candidates"] = list(distinct.values())[:10]
+            out["ambiguous"] = True
+            return out
+        return None
+
+    # 1) 精确别名（最高优先级）
+    exact_hits = [h for h in (exact(A_ALIASES, "cn"), exact(ALIASES, "hk")) if h]
+    if force_cn:
+        exact_hits = [h for h in exact_hits if h["market"] == "cn"] or exact_hits
+    if force_hk:
+        exact_hits = [h for h in exact_hits if h["market"] == "hk"] or exact_hits
+    got = unique_or_ambiguous(exact_hits, "")
+    if got:
+        return got
+
+    # 2) 唯一子串别名
+    if force_cn:
+        sub_hits = substr(A_ALIASES, "cn")
+    elif force_hk:
+        sub_hits = substr(ALIASES, "hk")
+    else:
+        sub_hits = substr(A_ALIASES, "cn") + substr(ALIASES, "hk")
+    got = unique_or_ambiguous(sub_hits, "名称")
+    if got:
+        return got
+
+    # 3) 纯数字代码：短码必须消歧，6 位 A / 5 位港股才是唯一
     digits = "".join(ch for ch in clean if ch.isdigit())
     if digits and not any(ch.isalpha() for ch in clean):
-        if force_hk:
-            if len(digits) <= 5:
-                return digits.zfill(5), clean, None
-            return None, None, "港股代码为 5 位；请切换到 A 股或输入 5 位港股代码"
-        if force_cn:
-            if len(digits) == 6:
-                return digits, clean, None
-            return None, None, "A 股代码为 6 位；请切换到港股或输入 6 位 A 股代码"
+        if force_hk and len(digits) <= 5:
+            return {"code": digits.zfill(5), "display": clean, "error": None,
+                    "candidates": [], "ambiguous": False}
+        if force_cn and len(digits) == 6:
+            return {"code": digits, "display": clean, "error": None,
+                    "candidates": [], "ambiguous": False}
         if len(digits) == 6:
-            return digits, clean, None
-        return digits.zfill(5), clean, None
+            return {"code": digits, "display": clean, "error": None,
+                    "candidates": [], "ambiguous": False}
+        if len(digits) in (4, 5):  # 港股 4/5 位简写唯一（A 股恒为 6 位）
+            return {"code": digits.zfill(5), "display": clean, "error": None,
+                    "candidates": [], "ambiguous": False}
+        if len(digits) <= 3:
+            out = dict(empty)
+            out["error"] = f"代码「{q}」位数不足，可能是港股或 A 股，请点选："
+            out["candidates"] = [_cand(digits.zfill(5), f"港股 {digits.zfill(5)}", "hk"),
+                                 _cand(digits.zfill(6), f"A 股 {digits.zfill(6)}", "cn")]
+            out["ambiguous"] = True
+            return out
 
+    # 4) 在线搜索：多个结果一律返回候选，不替用户猜
     try:
         import yfinance as yf
-        s = yf.Search(clean, max_results=10)
-        quotes = s.quotes or []
+        quotes = (yf.Search(clean, max_results=10).quotes or [])
         want_order = (False,) if force_hk else (True,) if force_cn else (True, False)
+        hits: list[dict[str, str]] = []
         for want_cn in want_order:
             for item in quotes:
                 sym = str(item.get("symbol") or "").upper()
                 if want_cn and sym.endswith((".SS", ".SZ", ".BJ")):
                     d = "".join(c for c in sym[:-3] if c.isdigit())
                     if len(d) == 6:
-                        return d, str(item.get("shortname") or clean), None
+                        hits.append(_cand(d, str(item.get("shortname") or clean), "cn"))
                 if not want_cn and sym.endswith(".HK"):
                     d = "".join(c for c in sym[:-3] if c.isdigit())
                     if d:
-                        return d.zfill(5), str(item.get("shortname") or clean), None
+                        hits.append(_cand(d.zfill(5), str(item.get("shortname") or clean), "hk"))
+        got = unique_or_ambiguous(hits, "搜索")
+        if got:
+            return got
     except Exception:  # noqa: BLE001
         pass
-    return None, None, f"未识别「{q}」；请输入公司名、A 股 6 位代码或港股 5 位代码"
+    out = dict(empty)
+    out["error"] = f"未识别「{q}」；请输入公司名、A 股 6 位代码或港股 5 位代码"
+    return out
 
 
 class _Args:  # 给 resolve_llm_config 用的轻量参数对象
@@ -193,9 +260,11 @@ def generate_report(payload: dict[str, Any],
     quote_source = str(payload.get("quote_source") or "auto").strip().lower()
     if quote_source not in ("auto", "sina", "em", "yfinance"):
         quote_source = "auto"
-    code, display, err = resolve_company(str(payload.get("company") or ""), market=market)
+    resolved = resolve_company_ex(str(payload.get("company") or ""), market=market)
+    code, display, err = resolved["code"], resolved["display"], resolved["error"]
     if err:
-        return {"ok": False, "error": err}
+        return {"ok": False, "error": err,
+                "candidates": resolved["candidates"], "ambiguous": resolved["ambiguous"]}
 
     days = int(payload.get("days") or 500)
     days = max(30, min(days, 2000))
@@ -354,6 +423,14 @@ button.ghost{background:#fff;color:#374151;border:1px solid var(--line);border-r
 button.ghost:hover{border-color:var(--blue);color:var(--blue);}
 .status{margin-top:10px;font-size:12px;color:var(--muted);min-height:18px;white-space:pre-line;}
 .status.err{color:var(--red);}
+.candidates{margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#fff;}
+body.dark .candidates{background:#0f172a;}
+.candidates .ct{font-size:12px;color:var(--muted);margin-bottom:8px;}
+.candidates .cl{display:flex;gap:8px;flex-wrap:wrap;}
+.cand{border:1px solid var(--line);background:#f8fafc;color:#374151;border-radius:8px;padding:7px 12px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:border-color .16s ease,color .16s ease;}
+.cand:hover{border-color:var(--blue);color:var(--blue);}
+.cand .mkt{font-size:10px;opacity:.65;border:1px solid currentColor;border-radius:4px;padding:0 4px;}
+body.dark .cand{background:#1e293b;color:#cbd5e1;}
 .progress{margin-top:14px;display:none;}
 .progress.on{display:block;}
 .progress-track{height:8px;background:#e5e7eb;border-radius:999px;overflow:hidden;}
@@ -467,6 +544,7 @@ body.dark .meta b{color:#e5e7eb;}
     <div class="steps" id="steps"></div>
   </div>
   <div class="status" id="status"></div>
+  <div class="candidates hidden" id="candidates"></div>
   <div class="tips">
     <div>支持港股与 A 股：顶部「市场」按钮可选自动识别 / 港股 / A 股。</div>
     <div>选港股时按 5 位代码与港股别名表解析（HKD），选 A 股时按 6 位代码与沪深京别名表解析（CNY）。</div>
@@ -486,7 +564,7 @@ body.dark .meta b{color:#e5e7eb;}
     <button class="ghost" id="newtab"><svg class="ic" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg>新标签打开</button>
     <button class="ghost" id="print"><svg class="ic" viewBox="0 0 24 24"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 14h12v8H6z"/></svg>导出 PDF（打印）</button>
   </div>
-  <iframe id="frame" title="投研报告预览"></iframe>
+  <iframe id="frame" title="投研报告预览" sandbox="allow-scripts allow-modals"></iframe>
 </div>
 </div>
 
@@ -501,6 +579,28 @@ const asLines = s => String(s == null ? '' : s)
 function setStatus(msg, err = false) {
   $('status').textContent = asLines(msg);
   $('status').className = err ? 'status err' : 'status';
+}
+function clearCandidates() {
+  $('candidates').classList.add('hidden');
+  $('candidates').innerHTML = '';
+}
+function showCandidates(msg, list) {
+  clearCandidates();
+  setStatus(msg, true);
+  if (!Array.isArray(list) || !list.length) return;
+  const box = $('candidates');
+  box.innerHTML = '<div class="ct">请点选一个标的后重新生成：</div><div class="cl">' +
+    list.map((c, i) => '<button type="button" class="cand" data-i="' + i + '">' +
+      '<b>' + esc(c.name || c.code) + '</b><span>' + esc(c.code) + '</span>' +
+      '<span class="mkt">' + (c.market === 'hk' ? '港股' : 'A股') + '</span></button>').join('') + '</div>';
+  box.classList.remove('hidden');
+  box.querySelectorAll('.cand').forEach(b => b.onclick = () => {
+    const c = list[Number(b.dataset.i)];
+    $('company').value = c.code;
+    setMarket(c.market === 'hk' ? 'hk' : 'cn');
+    clearCandidates();
+    generate(false);
+  });
 }
 let lastHtml = '';
 let stages = [];
@@ -613,7 +713,10 @@ async function api(path, body) {
   const res = await fetch(API_ROOT + path, body ? {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
   } : undefined);
-  if (!res.ok) throw new Error('服务返回 ' + res.status + '（请确认 Web 服务已启动）');
+  if (!res.ok) {
+    if (res.status === 404 && path.startsWith('/api/job/')) throw new Error('任务不存在或已过期');
+    throw new Error('服务返回 ' + res.status + '（请确认 Web 服务已启动）');
+  }
   const text = await res.text();
   try { return JSON.parse(text); }
   catch (e) { throw new Error('服务返回了非 JSON 响应：' + text.slice(0, 80)); }
@@ -635,6 +738,7 @@ async function generate(silent = false) {
   const btn = $('go'); if (!silent) btn.disabled = true;
   if (!silent) {
     setStatus('');
+    clearCandidates();
     $('result').classList.add('hidden');
     $('progress').classList.add('on');
     $('progressFill').style.background = '';
@@ -661,6 +765,10 @@ async function generate(silent = false) {
       llm_base_url: $('baseurl').value.trim(),
       theme: activeTheme
     });
+    if (Array.isArray(start.candidates) && start.candidates.length) {
+      if (!silent) showCandidates(start.error || '请点选标的', start.candidates);
+      return;
+    }
     if (!start.job_id) throw new Error(start.error || '任务创建失败');
 
     let data = null;
@@ -672,6 +780,10 @@ async function generate(silent = false) {
       if (st.status === 'error') throw new Error(st.error || '生成失败');
       data = st.result;
       break;
+    }
+    if (data && Array.isArray(data.candidates) && data.candidates.length) {
+      if (!silent) showCandidates(data.error || '请点选标的', data.candidates);
+      return;
     }
     if (!data || !data.ok) throw new Error((data && data.error) || '生成失败');
 
@@ -728,7 +840,7 @@ $('newtab').onclick = () => {
 };
 $('print').onclick = () => {
   const f = $('frame');
-  if (f && f.contentWindow) { f.contentWindow.focus(); f.contentWindow.print(); }
+  if (f && f.contentWindow) { f.contentWindow.focus(); f.contentWindow.postMessage({__ic_print__:true}, '*'); }
 };
 $('company').addEventListener('keydown', e => { if (e.key === 'Enter') $('go').click(); });
 </script>
@@ -748,7 +860,7 @@ class Handler(BaseHTTPRequestHandler):
         # 本地工具：允许 file:// 预览页与 WorkBuddy 内置浏览器（跨源）调用本机 API。
         # 仅回显请求的 Origin，不使用 '*'，避免凭据场景下浏览器拒绝。
         origin = self.headers.get("Origin")
-        if origin:
+        if origin and _is_local_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.end_headers()
@@ -757,7 +869,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         """跨源预检：file:// 或 WorkBuddy 预览代理发起 POST 前必然先走这里。"""
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        origin = self.headers.get("Origin")
+        if origin and _is_local_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "600")
@@ -783,7 +897,10 @@ class Handler(BaseHTTPRequestHandler):
                     ("status", "pct", "stage", "step", "error", "result")
                 }
             if snapshot is None:
-                self._json({"status": "error", "error": "任务不存在或已过期"})
+                self._send(404,
+                           json.dumps({"status": "error", "error": "任务不存在或已过期"},
+                                      ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
             else:
                 snapshot["stages"] = list(rf.STAGES)
                 self._json(snapshot)
@@ -797,20 +914,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             origin = self.headers.get("Origin")
-            # 本地单人工具：只拒绝明确的外网跨站来源；放行同源、localhost、
-            # 127.0.0.1 各端口以及 file:// 预览页（Origin: null）。
-            if origin and origin != "null":
-                parsed_origin = urlparse(origin)
-                oh = (parsed_origin.hostname or "").lower()
-                if oh not in ("localhost", "127.0.0.1", "::1"):
-                    self._send(403, b"Forbidden", "text/plain; charset=utf-8")
-                    return
+            # 本地单人工具：拒绝 null（file://）与所有外部跨站来源；
+            # 放行无 Origin（curl / 同源）以及 localhost / 127.0.0.1 / ::1 的任意端口。
+            if origin and not _is_local_origin(origin):
+                self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                return
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > MAX_BODY_BYTES:
                 msg = f"请求体大小须在 1~{MAX_BODY_BYTES} 字节内".encode("utf-8")
                 self._send(413, msg, "text/plain; charset=utf-8")
                 return
-            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send(400, "请求体不是合法 JSON".encode("utf-8"), "text/plain; charset=utf-8")
+                return
+            if not str(payload.get("company") or "").strip():
+                self._send(400, "请输入公司名或代码".encode("utf-8"), "text/plain; charset=utf-8")
+                return
+            if payload.get("days") is not None:
+                try:
+                    int(payload["days"])
+                except (TypeError, ValueError):
+                    self._send(400, "days 必须为整数".encode("utf-8"), "text/plain; charset=utf-8")
+                    return
             _gc_jobs()
             job_id = uuid.uuid4().hex[:12]
             with JOBS_LOCK:

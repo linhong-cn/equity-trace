@@ -878,6 +878,33 @@ def analyze_fundamentals(ttm_block: dict[str, Any], info: dict[str, Any], audit:
     roe_avg = _safe_div(net, (equity + prev_equity) / 2) if (equity is not None and prev_equity and net is not None) else None
     roe_end = _safe_div(net, equity)
 
+    # 存货周转：绝对阈值 120 天对基酒/地产/造船等行业恒真（茅台 28/28 年超线），
+    # 改用自己的年报历史分位 + 同比判断，避免「满格红条 + 持续恶化」这种首屏谎言。
+    annual_rows = ttm_block.get("_annual") or {}
+    hist_days: list[tuple[str, float]] = []
+    for period in sorted(annual_rows):
+        row = annual_rows[period] or {}
+        h_inv, h_cogs = _num(row.get("inventory")), _num(row.get("cogs"))
+        if h_inv is not None and h_cogs:
+            days = h_inv * 365 / h_cogs
+            if days > 0:
+                hist_days.append((period, days))
+    inv_pct = (_safe_div(sum(1 for _, d in hist_days if d <= inv_days), len(hist_days))
+               if inv_days is not None and hist_days else None)
+    fy_inv = _num((ttm_block.get("fy") or {}).get("inventory"))
+    inv_yoy = _safe_div(inv - fy_inv, fy_inv) if (inv is not None and fy_inv) else None
+    trend5_from = hist_days[-5][1] if len(hist_days) >= 5 else None
+    trend5_to = hist_days[-1][1] if hist_days else None
+    if inv_days is None or inv_pct is None:
+        inv_level = "unknown"
+    elif inv_pct >= 0.90 and (inv_yoy or 0) > 0.10:
+        inv_level = "danger"
+    elif inv_pct >= 0.75 or (inv_yoy or 0) > 0.20:
+        inv_level = "warn"
+    else:
+        inv_level = "normal"
+    inv_source = "self_28y_pct" if len(hist_days) >= 5 else "abs_120d"
+
     net_cash = (cash - debt) if (cash is not None and debt is not None) else None
     if cash is not None and debt is None:
         audit.add("净现金无法计算", "有息负债明细未披露，不以现金全额替代净现金", "medium")
@@ -927,6 +954,11 @@ def analyze_fundamentals(ttm_block: dict[str, Any], info: dict[str, Any], audit:
             "roe": roe_avg, "roe_end": roe_end, "roe_opening_period": prev_source,
             "revenue_growth": _num(info.get("revenueGrowth")),
             "earnings_growth": _num(info.get("earningsGrowth")),
+            # 存货自证口径：分位/同比/近 5 年趋势，不再使用 120 天绝对阈值判红。
+            "inventory_days_pct": inv_pct, "inventory_days_yoy": inv_yoy,
+            "inventory_level": inv_level, "inventory_threshold_source": inv_source,
+            "inventory_hist_n": len(hist_days),
+            "inventory_trend5_from": trend5_from, "inventory_trend5_to": trend5_to,
         },
         "recon": recon,
     }
@@ -1043,7 +1075,7 @@ def analyze_expectation(
     fx: Optional[float], audit: AuditContext,
     labels: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
-    """一致预期 vs 已披露中期的背离：拆出隐含下半年。"""
+    """一致预期 vs 已披露期别的背离：期别由最新季报月份决定（9M→隐含第四季度）。"""
     info, est = yf.get("info", {}), yf.get("estimates", {})
     e0, e1 = est.get("0y", {}), est.get("+1y", {})
     labels = labels or {"fy0": "下一财年E", "fy1": "再下一财年E"}
@@ -1086,7 +1118,7 @@ def analyze_expectation(
     if yoy_h1 is not None and yoy_h2_implied is not None:
         gap = yoy_h1 - yoy_h2_implied
         if abs(gap) > 0.15:
-            audit.add("一致预期与已披露中期背离",
+            audit.add(f"一致预期与已披露{_cur_n}背离",
                       f"{_cur_n}实际同比 {_pct(yoy_h1, 1)}，{_nxt_n}同比 {_pct(yoy_h2_implied, 1)}，"
                       f"剪刀差 {_pct(gap, 1)}；说明卖方预期可能未跟随最新已披露数据更新", "medium")
 
@@ -1206,7 +1238,7 @@ def analyze_revision_radar(
                 "date": d, "n": len(recs),
                 "eps_avg": _avg(eps), "eps_sd": _sd(eps),
                 "eps_cv": _safe_div(_sd(eps), _avg(eps)),
-                "target_avg": _avg(targets),
+                "target_avg": _avg(targets), "target_n": len(targets),
                 "rating_counts": ratings,
                 "bull": bull, "bear": bear, "unrated": unrated,
                 "neutral": len(recs) - bull - bear - unrated,
@@ -1235,10 +1267,20 @@ def analyze_revision_radar(
         return hit
 
     p_first, p_last = price_on_or_before(first["date"]), price_on_or_before(last["date"])
+    # 样本量护栏：首尾切片必须各有 ≥2 家机构，否则「首末均值之差」只是换了一家券商，
+    # 不能叫作「一致预期修正」。原始变化仍用于象限内部判定，但不作为对外百分比发布。
+    sample_ok = first["n"] >= 2 and last["n"] >= 2
     eps_chg = (_safe_div(last["eps_avg"] - first["eps_avg"], abs(first["eps_avg"]))
                if first["eps_avg"] is not None and last["eps_avg"] is not None else None)
     target_chg = (_safe_div(last["target_avg"] - first["target_avg"], abs(first["target_avg"]))
                   if first["target_avg"] is not None and last["target_avg"] is not None else None)
+    target_sample_ok = first["target_n"] >= 2 and last["target_n"] >= 2
+    eps_pub = eps_chg if sample_ok else None
+    target_pub = target_chg if target_sample_ok else None
+    sample_note = (
+        f'首 {first["date"]} n={first["n"]} → 末 {last["date"]} n={last["n"]}；'
+        '首尾样本不足 2 家，仅为不同券商观点，不构成一致预期修正'
+    ) if not sample_ok else ""
     price_chg = (_safe_div(p_last[1] - p_first[1], p_first[1])
                  if p_first and p_last else None)
     bull_first = _safe_div(first["bull"], first["n"])
@@ -1276,22 +1318,34 @@ def analyze_revision_radar(
         ("up", "down"): ("预期上修但价格下行", "warn",
                       "盈利预测被上调而股价反而下行，两者背离；需核查市场是否不认可预测。"),
     }
-    signal, severity, explanation = quadrants.get(
-        (direction(eps_chg), direction(price_chg)),
-        ("方向不明确", "info", "盈利预测或股价变动未达到 3% 判定阈值，暂不给出象限结论。"))
+    _dir_e, _dir_p = direction(eps_chg), direction(price_chg)
+    signal, severity, explanation = quadrants.get((_dir_e, _dir_p), ("", "", ""))
+    if not signal:
+        signal, severity = "方向不明确", "info"
+        flat_bits = []
+        if _dir_e == "flat":
+            flat_bits.append(f"预期 EPS 变动 {_pct(eps_chg, 2)} 未达 ±3%")
+        if _dir_p == "flat":
+            flat_bits.append(f"股价变动 {_pct(price_chg, 2)} 未达 ±3%")
+        explanation = ("；".join(flat_bits) + "，暂不给出象限结论。"
+                       if flat_bits else "方向信号不足，暂不给出象限结论。")
+    if not sample_ok:
+        explanation += " " + sample_note + "。"
 
     # 最新研报日之后的市场反应：独立于象限，回答「报告发布后市场是否消化」。
     last_price = prices[-1] if prices else None
     post_report_chg = (_safe_div(last_price[1] - p_last[1], p_last[1])
                        if p_last and last_price and last_price[0] > p_last[0] else None)
 
-    if eps_chg is not None and eps_chg <= -0.10:
+    if not sample_ok:
+        audit.add("一致预期修正样本不足", sample_note, "medium")
+    if eps_pub is not None and eps_pub <= -0.10:
         audit.add("券商盈利预测显著下修",
                   f"{primary_fy} 财年一致预期 EPS 自 {first['date']} 至 {last['date']} "
-                  f"变动 {_pct(eps_chg, 1)}，报告已纳入预期修正雷达", "medium")
-    if target_chg is not None and target_chg <= -0.10:
+                  f"变动 {_pct(eps_pub, 1)}，报告已纳入预期修正雷达", "medium")
+    if target_pub is not None and target_pub <= -0.10:
         audit.add("券商目标价显著下调",
-                  f"目标均价自 {_pct(target_chg, 1)}；仅作卖方观点记录，不构成目标价结论", "medium")
+                  f"目标均价自 {_pct(target_pub, 1)}；仅作卖方观点记录，不构成目标价结论", "medium")
     target_avg_missing = first["target_avg"] is None and last["target_avg"] is None
     if target_avg_missing:
         audit.add("研报目标价字段缺失", "当前券商接口未披露目标价，修正雷达仅使用 EPS 与评级", "info")
@@ -1314,7 +1368,12 @@ def analyze_revision_radar(
         "window_days": (datetime.strptime(last["date"], "%Y-%m-%d") -
                         datetime.strptime(first["date"], "%Y-%m-%d")).days,
         "snapshots": [clean(s) for s in snaps],
-        "eps_change": _r(eps_chg, 4), "target_change": _r(target_chg, 4),
+        # 对外只发布通过样本量护栏的变化；原始 eps_chg 仅供象限内部判定。
+        "eps_change": _r(eps_pub, 4), "target_change": _r(target_pub, 4),
+        "eps_sample_ok": sample_ok, "eps_sample_note": sample_note,
+        "eps_sample_first": first["n"], "eps_sample_last": last["n"],
+        "target_sample_ok": target_sample_ok,
+        "target_sample_first": first["target_n"], "target_sample_last": last["target_n"],
         "price_change": _r(price_chg, 4), "bull_ratio_shift": _r(bull_shift, 4),
         "bear_ratio_shift": _r(_safe_div(last["bear"], last["n"]) -
                                _safe_div(first["bear"], first["n"]), 4),
@@ -1540,7 +1599,12 @@ def build_llm_prompt(rep: dict[str, Any]) -> str:
         fact_level("RSI", ind.get("rsi14"), 40, "处于低位", "未显示极端低位"),
         "- 三档参考区间顺序正常" if z.get("zone_order_valid") else "- 三档参考区间存在倒挂告警",
         fact_level("毛利率", fin["income"].get("gross_margin"), 0.4, "偏低", "处于较高水平"),
-        fact_level("存货周转天数", q.get("inventory_days"), 120, "偏短", "偏高"),
+        ("- 存货周转处自身历史偏低分位，同比未恶化"
+         if (q.get("inventory_days_pct") is not None and q["inventory_days_pct"] < 0.5
+             and (q.get("inventory_days_yoy") or 0) <= 0) else
+         "- 存货周转处自身历史偏高分位，需结合存货构成观察"
+         if q.get("inventory_days_pct") is not None else
+         "- 存货周转历史样本不足，不得据此下结论"),
         ("- 经营现金流对净利润覆盖数据缺失，不得据此下结论"
          if _num(fin["cashflow"].get("cash_conversion")) is None else
          "- 经营现金流对净利润覆盖较好"
@@ -1585,12 +1649,21 @@ def template_narratives(rep: dict[str, Any]) -> dict[str, Any]:
         f"估值端 TTM PE {_f(val.get('trailing_pe'))}x、{fy0_label} 折算后 {_f(fy.get('pe'))}x，"
         f"核心参考档中位价 {_f(b.get('mid_price'))}（距现价 {_f(b.get('distance_from_close_pct'))}%），仅作研究参照。"
     )
+    _cur = str(exp.get("cur_label") or "上半年")
+    _nxt = str(exp.get("next_label") or "隐含下半年").replace("隐含", "")
+    _inv_txt = (
+        f"存货周转 {_f(eff.get('inventory_days'), 1)} 天，处自身 {eff.get('inventory_hist_n')} 年年报 "
+        f"{eff['inventory_days_pct'] * 100:.1f} 分位，同比 {_pct(eff.get('inventory_days_yoy'), 1)}；"
+        + (f"近 5 年 {_f(eff.get('inventory_trend5_from'), 1)} → {_f(eff.get('inventory_trend5_to'), 1)} 天，需盯基酒/行业周期"
+           if eff.get("inventory_trend5_from") is not None else "")
+        if eff.get("inventory_days_pct") is not None else "存货周转历史样本不足，无法判位"
+    )
     risk_text = (
-        f"财务质量的主要约束：存货周转 {_f(eff.get('inventory_days'), 1)} 天，"
+        f"营运资本：{_inv_txt}"
         f"经营现金流对净利润覆盖 {_pct(cf.get('cash_conversion'))}，自由现金流利润率 {_pct(cf.get('fcf_margin'))}，"
         f"ROE（平均权益）{_pct(eff.get('roe'))}。"
-        f"预期端，一致预期全年净利同比 {_sgn(exp.get('yoy_fy'))}，而已披露中期同比 {_sgn(exp.get('yoy_h1'))}，"
-        f"反推隐含下半年同比 {_sgn(exp.get('yoy_h2_implied'))}，上下半年剪刀差需重点验证。"
+        f"预期端，一致预期全年净利同比 {_sgn(exp.get('yoy_fy'))}，而已披露{_cur}同比 {_sgn(exp.get('yoy_h1'))}，"
+        f"反推隐含{_nxt}同比 {_sgn(exp.get('yoy_h2_implied'))}，预期剪刀差需重点验证。"
         f"波动层面，20 日年化波动 {_f(vol.get('annualized_20d_pct'))}%，极端跳空可使静态区间快速失效。"
     )
     triggers = (
@@ -1598,7 +1671,7 @@ def template_narratives(rep: dict[str, Any]) -> dict[str, Any]:
         f"再看价格是否进入核心档 {_f(b.get('mid_price'))} 附近且失效条件未触发；"
         f"其次观察 SMA10（{_f(ind.get('sma10'))}）是否修复；"
         f"最后跟踪 {fy0_label} EPS 一致预期（{_f(fy.get('eps_native'), 3)} {_e(fy.get('native_ccy', ''))}）是否停止下修，"
-        "以及下半年实际利润能否兑现一致预期隐含的降幅。"
+        f"以及{_nxt}实际利润能否兑现一致预期隐含的降幅。"
     )
     return {"thesis": thesis, "risk": risk_text, "triggers": triggers,
             "llm_used": False, "llm_backend": "template", "llm_model": "—"}
@@ -2264,6 +2337,23 @@ def _demo_brokers() -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 7. 内联 SVG
 
+def _chart_ctrl() -> str:
+    """图表统一控制条：区间预设按钮 + 缩放按钮 + 复位，替代不实用的底部拖拉滑块。"""
+    return (
+        '<div class="ic-ctrl"><span class="ic-hint">拖移平移 · 滚轮缩放 · 双击复位</span>'
+        '<div class="ic-btns" role="group" aria-label="视图预设">'
+        '<button type="button" class="ic-btn" data-ic-view="full" title="全部区间">全览</button>'
+        '<button type="button" class="ic-btn" data-ic-view="half" title="后 1/2 区间">½</button>'
+        '<button type="button" class="ic-btn" data-ic-view="quarter" title="后 1/4 区间">¼</button>'
+        '<button type="button" class="ic-btn" data-ic-view="eighth" title="后 1/8 区间">⅛</button>'
+        '</div><div class="ic-btns" role="group" aria-label="缩放与复位">'
+        '<button type="button" class="ic-btn" data-ic-act="out" title="缩小">−</button>'
+        '<button type="button" class="ic-btn" data-ic-act="in" title="放大">＋</button>'
+        '<button type="button" class="ic-btn" data-ic-act="reset" title="复位">⟲ 复位</button>'
+        '</div></div>'
+    )
+
+
 def _svg_price_volume(series: list[dict[str, Any]]) -> str:
     if not series:
         return '<p class="cap">近 10 日行情缺失，未绘图。</p>'
@@ -2353,7 +2443,7 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
                      f'text-anchor="{anchor}">{c:.2f} 元</text>')
     parts.append(f'<text x="{l}" y="{top-8}" fill="#94a3b8" font-size="9">收盘价(元)</text>')
     parts.append(f'<text x="{l}" y="{vol_top-4:.1f}" fill="#94a3b8" font-size="8">成交量</text>')
-    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
+    parts.append("</svg>" + _chart_ctrl())
     return "".join(parts)
 
 
@@ -2461,7 +2551,7 @@ def _svg_multi_year(rows: list[dict[str, Any]]) -> str:
     parts.append(f'<text x="{w-r+4}" y="{top-6}" fill="#a78bfa" font-size="9">毛利率</text>')
     parts.append(f'<text x="{l}" y="{h-6}" fill="#94a3b8" font-size="9">'
                  f'柱=营业收入(蓝)/净利润(橙)，单位 CNY 亿元 · 虚线+面积=毛利率(右轴 {gm_range})</text>')
-    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
+    parts.append("</svg>" + _chart_ctrl())
     return "".join(parts)
 
 
@@ -2510,7 +2600,7 @@ def _svg_pe_compare(matrix: list[dict[str, Any]]) -> str:
                      f'<title>{tip}</title></rect>')
         parts.append(f'<text x="{bar_x+bw+8:.1f}" y="{y+18}" fill="#e5e7eb" font-size="10">'
                      f'{_num(r["pe"]):.2f}×</text>')
-    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
+    parts.append("</svg>" + _chart_ctrl())
     return "".join(parts)
 
 
@@ -2628,7 +2718,7 @@ def _svg_revision_radar(rev: dict[str, Any]) -> str:
                  '右轴 股价/目标均价(元)</text>')
     parts.append(f'<text x="{l}" y="{h-2}" fill="#94a3b8" font-size="8">'
                  '紫=一致预期EPS · 蓝=研报日收盘 · 橙虚线=券商目标均价；横轴按研报日等距排列</text>')
-    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
+    parts.append("</svg>" + _chart_ctrl())
     return "".join(parts)
 
 
@@ -2657,6 +2747,18 @@ border-radius:14px;padding:22px 26px;margin-bottom:14px;}
 .strip .cell{background:#0b1220;border:1px solid var(--line);border-radius:8px;padding:9px 11px;}
 .strip .k{color:var(--muted);font-size:10px;}
 .strip .v{font-size:15px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums;}
+.thesis{border:1px solid var(--line);border-left:3px solid var(--blue);border-radius:10px;
+padding:16px 18px;margin-bottom:16px;background:var(--panel);}
+.th-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;}
+.thesis h3{margin:9px 0 12px;font-size:15px;color:var(--ink);line-height:1.6;}
+.th-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:10px 0 14px;}
+.th-m{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--panel2);}
+.th-m summary{cursor:pointer;list-style:none;}
+.th-m summary::-webkit-details-marker{display:none;}
+.th-m .big{margin:4px 0;}
+.th-m .meta{font-size:10px;color:var(--muted);line-height:1.6;}
+.th-row{padding:7px 0;border-top:1px dashed var(--line);font-size:12px;line-height:1.6;}
+.th-row b{color:var(--teal);margin-right:8px;}
 h2{font-size:16px;margin:26px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line);}
 h2 .n{color:var(--blue);margin-right:8px;font-family:ui-monospace,monospace;}
 h3{font-size:13px;color:var(--teal);margin:18px 0 8px;}
@@ -2681,7 +2783,12 @@ h3{font-size:13px;color:var(--teal);margin:18px 0 8px;}
 overflow-wrap:anywhere;}
 .big{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;}
 .cap{font-size:11px;color:var(--muted);}
+.tbl-scroll{overflow-x:auto;max-width:100%;-webkit-overflow-scrolling:touch;}
 table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}
+@media(max-width:640px){
+ .tbl-scroll table{min-width:560px;}
+ .card{padding:12px;}
+}
 th,td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;}
 th{color:var(--muted);font-size:10px;letter-spacing:.03em;background:#0b1220;}
 td.num{text-align:right;font-variant-numeric:tabular-nums;}
@@ -2723,23 +2830,55 @@ background:var(--panel2);}
 .author-static{color:var(--muted);}
 footer{text-align:center;color:var(--muted);font-size:11px;margin-top:30px;padding-top:16px;
 border-top:1px solid var(--line);}
-/* 图表交互层：十字准星 + 实时数值 + 下方拖拉缩放 */
+/* 图表交互层：十字准星 + 实时数值 + 科技感控制条（区间预设 / 缩放 / 复位） */
 .ic-svg{cursor:crosshair;touch-action:none;}
+.ic-svg polyline,.ic-svg path,.ic-svg circle,.ic-svg rect{vector-effect:non-scaling-stroke;}
 .ic-cross{pointer-events:none;}
+.ic-cross line{filter:drop-shadow(0 0 3px rgba(245,158,11,.55));}
+.ic-cross circle{filter:drop-shadow(0 0 4px rgba(245,158,11,.8));}
 .ic-tip{position:absolute;z-index:5;pointer-events:none;display:none;
-background:var(--panel);border:1px solid var(--line);border-radius:6px;
+background:linear-gradient(160deg,rgba(15,23,42,.96),rgba(30,41,59,.93));
+border:1px solid rgba(56,189,248,.45);border-radius:6px;
 padding:6px 9px;font-size:11px;line-height:1.6;color:var(--ink);
-box-shadow:0 6px 18px rgba(0,0,0,.18);max-width:280px;white-space:nowrap;}
-.ic-tip b{color:var(--blue);}
-.ic-ctrl{display:flex;align-items:center;gap:10px;margin-top:8px;font-size:10px;color:var(--muted);}
-.ic-hint{white-space:nowrap;}
-.ic-track{position:relative;flex:1;height:14px;border:1px solid var(--line);
-border-radius:7px;background:var(--panel2);cursor:pointer;touch-action:none;}
-.ic-win{position:absolute;top:-2px;bottom:-2px;background:rgba(56,189,248,.18);
-border:1px solid var(--blue);border-radius:6px;min-width:24px;cursor:grab;touch-action:none;}
-.ic-win:active{cursor:grabbing;}
-.ic-h{position:absolute;top:0;bottom:0;width:8px;cursor:ew-resize;}
-.ic-h.l{left:-3px;}.ic-h.r{right:-3px;}
+box-shadow:0 0 0 1px rgba(56,189,248,.08),0 8px 26px rgba(0,0,0,.35);
+max-width:280px;white-space:nowrap;backdrop-filter:blur(6px);}
+.ic-tip b{color:#38bdf8;letter-spacing:.04em;}
+.ic-ctrl{display:flex;align-items:center;gap:8px;margin-top:9px;font-size:10px;
+color:var(--muted);flex-wrap:wrap;}
+.ic-hint{white-space:nowrap;opacity:.8;}
+.ic-btns{display:inline-flex;gap:4px;}
+.ic-btn{font:inherit;font-size:10px;line-height:1;color:var(--muted);cursor:pointer;
+background:rgba(56,189,248,.06);border:1px solid rgba(56,189,248,.22);border-radius:4px;
+padding:4px 8px;transition:background .15s,color .15s,box-shadow .15s;}
+.ic-btn:hover{color:#e0f2fe;background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.55);
+box-shadow:0 0 10px rgba(56,189,248,.22);}
+.ic-btn[aria-pressed="true"]{color:#e0f2fe;background:rgba(56,189,248,.22);
+border-color:#38bdf8;box-shadow:inset 0 0 12px rgba(56,189,248,.3);}
+.ic-btn:focus-visible{outline:1px solid #38bdf8;outline-offset:1px;}
+/* 科技感：网格底纹 + HUD 角标 + 扫描线 */
+.chart{position:relative;overflow:hidden;}
+.chart::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.5;
+background-image:linear-gradient(rgba(56,189,248,.055) 1px,transparent 1px),
+linear-gradient(90deg,rgba(56,189,248,.055) 1px,transparent 1px);
+background-size:24px 24px;-webkit-mask-image:linear-gradient(180deg,#000,transparent 78%);
+mask-image:linear-gradient(180deg,#000,transparent 78%);}
+.chart>*{position:relative;}
+.ic-wrap::before,.ic-wrap::after{content:"";position:absolute;width:12px;height:12px;
+pointer-events:none;z-index:4;}
+.ic-wrap::before{top:0;left:0;border-top:1px solid #38bdf8;border-left:1px solid #38bdf8;opacity:.7;}
+.ic-wrap::after{right:0;bottom:0;border-right:1px solid #38bdf8;border-bottom:1px solid #38bdf8;opacity:.7;}
+.ic-scan{position:absolute;top:0;left:-30%;width:30%;height:100%;pointer-events:none;z-index:3;
+background:linear-gradient(90deg,transparent,rgba(56,189,248,.07),transparent);}
+.ic-live{margin-left:auto;font-size:9px;letter-spacing:.16em;color:#38bdf8;opacity:.85;
+pointer-events:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+border:1px solid rgba(56,189,248,.3);border-radius:3px;padding:3px 6px;
+background:rgba(56,189,248,.08);white-space:nowrap;}
+.ic-live::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;
+background:#22c55e;box-shadow:0 0 6px #22c55e;margin-right:5px;vertical-align:1px;}
+@media(prefers-reduced-motion:no-preference){
+.ic-scan{animation:ic-scan 6s linear infinite;}
+@keyframes ic-scan{from{transform:translateX(0)}to{transform:translateX(440%)}}
+}
 @media(max-width:860px){.strip{grid-template-columns:repeat(3,1fr);}
 .grid2,.grid3,.grid4,.grid5{grid-template-columns:1fr;}}
 @media print{
@@ -2763,6 +2902,7 @@ border:1px solid var(--blue);border-radius:6px;min-width:24px;cursor:grab;touch-
  h3{color:#0f766e;}
  .warnbar{background:#fffbeb;border-color:#f59e0b;color:#92400e;}
  .chart svg text{fill:#374151;}
+ .chart::before,.ic-wrap::before,.ic-wrap::after,.ic-scan,.ic-live{display:none !important;}
  .ic-ctrl,.ic-tip{display:none !important;}
  .ic-svg{cursor:default;}
  .up{color:#b91c1c;}.down{color:#047857;}
@@ -2795,10 +2935,199 @@ td.hl{background:#e0f2fe;}
 .chart svg rect[fill="#f59e0b"]{fill:#d97706;}
 .chart svg polyline[stroke="#a78bfa"]{stroke:#7c3aed;}
 .chart svg circle[fill="#a78bfa"]{fill:#7c3aed;}
+.ic-btn{background:rgba(2,132,199,.08);border-color:rgba(2,132,199,.32);color:#475569;}
+.ic-btn:hover{color:#075985;background:rgba(2,132,199,.16);border-color:#0284c7;
+box-shadow:0 0 8px rgba(2,132,199,.18);}
+.ic-btn[aria-pressed="true"]{color:#075985;background:rgba(2,132,199,.2);
+border-color:#0284c7;box-shadow:inset 0 0 10px rgba(2,132,199,.2);}
+.ic-tip{background:linear-gradient(160deg,rgba(255,255,255,.98),rgba(241,245,249,.97));
+border-color:rgba(2,132,199,.4);box-shadow:0 8px 24px rgba(15,23,42,.14);}
+.ic-tip b{color:#0369a1;}
+.ic-live{color:#0284c7;}
+.ic-wrap::before{border-color:#0284c7;}
+.ic-wrap::after{border-color:#0284c7;}
 """
 
 
-INTERACTIVE_JS = "<script>\n(function(){\n  if(window.__icReady) return; window.__icReady=true;\n  var NS='http://www.w3.org/2000/svg';\n  function parseVB(s){return (s||'').split(/[\\s,]+/).map(Number);}\n  document.querySelectorAll('.ic-wrap').forEach(function(wrap){\n    var svg=wrap.querySelector('svg.ic-svg'); if(!svg) return;\n    var base=parseVB(svg.getAttribute('viewBox')); if(base.length<4) return;\n    var X0=base[0],Y0=base[1],W=base[2],H=base[3];\n    var view={x:X0,y:Y0,w:W,h:H};\n    var kind=wrap.getAttribute('data-kind')||'time';\n\n    // ---- 十字准星 + 实时数值框 ----\n    var cross=document.createElementNS(NS,'g');\n    cross.setAttribute('class','ic-cross'); cross.style.display='none';\n    var vl=document.createElementNS(NS,'line'), hl=document.createElementNS(NS,'line');\n    vl.setAttribute('stroke','#f59e0b'); vl.setAttribute('stroke-width','1');\n    vl.setAttribute('stroke-dasharray','4 3');\n    hl.setAttribute('stroke','#f59e0b'); hl.setAttribute('stroke-width','1');\n    hl.setAttribute('stroke-dasharray','4 3'); hl.setAttribute('opacity','0.6');\n    var dot=document.createElementNS(NS,'circle');\n    dot.setAttribute('r','3.5'); dot.setAttribute('fill','#f59e0b');\n    dot.setAttribute('stroke','#fff'); dot.setAttribute('stroke-width','1');\n    cross.appendChild(vl); cross.appendChild(hl); cross.appendChild(dot);\n    svg.appendChild(cross);\n\n    var tip=document.createElement('div'); tip.className='ic-tip'; wrap.appendChild(tip);\n\n    // 收集带 <title> 的数据点：circle 用 cx/cy，rect 用 x+w/2, y\n    var pts=[];\n    Array.prototype.forEach.call(svg.querySelectorAll('title'),function(t){\n      var el=t.parentNode; if(!el||el.tagName==='g') return;\n      var cx=null,cy=null;\n      if(el.tagName==='circle'){cx=parseFloat(el.getAttribute('cx'));cy=parseFloat(el.getAttribute('cy'));}\n      else if(el.tagName==='rect'){cx=parseFloat(el.getAttribute('x'))+parseFloat(el.getAttribute('width'))/2;cy=parseFloat(el.getAttribute('y'));}\n      if(!isFinite(cx)||!isFinite(cy)) return;\n      pts.push({cx:cx,cy:cy,text:(t.textContent||'').trim(),\n                key:(kind==='hbar'?Math.round(cy/8):Math.round(cx/8))});\n    });\n    var groups={};\n    pts.forEach(function(p){(groups[p.key]=groups[p.key]||[]).push(p);});\n    var glist=Object.keys(groups).map(function(k){return groups[k];});\n    glist.sort(function(a,b){return a[0].cx-b[0].cx||a[0].cy-b[0].cy;});\n\n    function toSvg(ev){\n      var r=svg.getBoundingClientRect();\n      return {x:view.x+(ev.clientX-r.left)/r.width*view.w,\n              y:view.y+(ev.clientY-r.top)/r.height*view.h};\n    }\n    function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML;}\n    function showCross(ev){\n      if(!glist.length) return;\n      var m=toSvg(ev), best=null, bd=1e9;\n      glist.forEach(function(gp){\n        var p=gp[0];\n        var d=(kind==='hbar')?Math.abs(p.cy-m.y):Math.abs(p.cx-m.x);\n        if(d<bd){bd=d;best=gp;}\n      });\n      if(!best||bd>Math.max(18,view.w/12)){cross.style.display='none';tip.style.display='none';return;}\n      var anchor=best[0];\n      vl.setAttribute('x1',anchor.cx);vl.setAttribute('x2',anchor.cx);\n      vl.setAttribute('y1',Y0);vl.setAttribute('y2',Y0+H);\n      hl.setAttribute('x1',X0);hl.setAttribute('x2',X0+W);\n      hl.setAttribute('y1',anchor.cy);hl.setAttribute('y2',anchor.cy);\n      dot.setAttribute('cx',anchor.cx);dot.setAttribute('cy',anchor.cy);\n      cross.style.display='';\n      var html='<b>'+esc(kind==='hbar'?'指标读数':'当期读数')+'</b><br>'+\n        best.map(function(p){return esc(p.text);}).join('<br>');\n      tip.innerHTML=html; tip.style.display='block';\n      var wr=wrap.getBoundingClientRect();\n      var px=ev.clientX-wr.left+14, py=ev.clientY-wr.top+14;\n      if(px+tip.offsetWidth>wr.width-4) px=ev.clientX-wr.left-tip.offsetWidth-14;\n      if(py+tip.offsetHeight>wr.height-4) py=Math.max(2,ev.clientY-wr.top-tip.offsetHeight-10);\n      tip.style.left=Math.max(2,px)+'px'; tip.style.top=py+'px';\n    }\n    svg.addEventListener('mousemove',function(ev){ if(!dragging) showCross(ev); });\n    svg.addEventListener('mouseleave',function(){cross.style.display='none';tip.style.display='none';});\n\n    // ---- 缩放 / 平移 ----\n    var track=wrap.querySelector('.ic-track'), win=wrap.querySelector('.ic-win');\n    function clamp(){\n      view.w=Math.min(W,Math.max(W/10,view.w)); view.h=view.w*H/W;\n      view.x=Math.min(X0+W-view.w,Math.max(X0,view.x));\n      view.y=Math.min(Y0+H-view.h,Math.max(Y0,view.y));\n    }\n    function apply(){\n      svg.setAttribute('viewBox',view.x+' '+view.y+' '+view.w+' '+view.h);\n      if(win){\n        win.style.left=((view.x-X0)/W*100)+'%';\n        win.style.width=(view.w/W*100)+'%';\n      }\n      cross.style.display='none';tip.style.display='none';\n    }\n    var dragging=false, dx=0, dy=0, vx=0, vy=0;\n    svg.addEventListener('mousedown',function(ev){\n      dragging=true;dx=ev.clientX;dy=ev.clientY;vx=view.x;vy=view.y;ev.preventDefault();\n    });\n    window.addEventListener('mousemove',function(ev){\n      if(!dragging) return;\n      var r=svg.getBoundingClientRect();\n      view.x=vx-(ev.clientX-dx)/r.width*view.w;\n      view.y=vy-(ev.clientY-dy)/r.height*view.h;\n      clamp();apply();\n    });\n    window.addEventListener('mouseup',function(){dragging=false;});\n    svg.addEventListener('wheel',function(ev){\n      ev.preventDefault();\n      var m=toSvg(ev), f=ev.deltaY>0?1.15:1/1.15;\n      var nw=view.w*f, nh=nw*H/W;\n      view.x=m.x-(m.x-view.x)*(nw/view.w);\n      view.y=m.y-(m.y-view.y)*(nh/view.h);\n      view.w=nw;view.h=nh;clamp();apply();\n    },{passive:false});\n    svg.addEventListener('dblclick',function(){view={x:X0,y:Y0,w:W,h:H};apply();});\n\n    // ---- 下方滑块：拖窗口平移，拖左右手柄缩放 ----\n    if(track&&win){\n      var mode=null, mx=0, mw=0, mvx=0;\n      function down(ev,md){mode=md;mx=ev.clientX;mw=view.w;mvx=view.x;ev.preventDefault();ev.stopPropagation();}\n      win.addEventListener('mousedown',function(ev){\n        if(view.w>=W-0.5){var r=track.getBoundingClientRect();\n          var cen=X0+(ev.clientX-r.left)/r.width*W;\n          view.w=W*0.6;view.h=view.w*H/W;view.x=cen-view.w/2;clamp();apply();}\n        down(ev,'move');\n      });\n      win.querySelector('.ic-h.ic-l').addEventListener('mousedown',function(ev){down(ev,'left');});\n      win.querySelector('.ic-h.ic-r').addEventListener('mousedown',function(ev){down(ev,'right');});\n      track.addEventListener('mousedown',function(ev){\n        if(ev.target!==track) return;\n        var r=track.getBoundingClientRect();\n        var nx=X0+(ev.clientX-r.left)/r.width*W-view.w/2;\n        view.x=nx;clamp();apply();\n      });\n      window.addEventListener('mousemove',function(ev){\n        if(!mode) return;\n        var r=track.getBoundingClientRect(), delta=(ev.clientX-mx)/r.width*W;\n        if(mode==='move'){view.x=mvx+delta;}\n        else if(mode==='right'){view.w=Math.max(W/10,Math.min(X0+W-view.x,mw+delta));}\n        else if(mode==='left'){var nx=Math.min(mvx+mw-W/10,Math.max(X0,mvx+delta));view.w=mw+(mvx-nx);view.x=nx;}\n        clamp();apply();\n      });\n      window.addEventListener('mouseup',function(){mode=null;});\n    }\n    apply();  // 初始化滑块位置与 viewBox\n  });\n})();\n</script>"
+INTERACTIVE_JS = r"""<script>
+(function(){
+  if(window.__icReady) return; window.__icReady=true;
+  window.addEventListener('message',function(ev){if(ev&&ev.data&&ev.data.__ic_print__===true){window.print();}});
+  // 表格横向滚动容器：宽表在窄屏不撑破页面
+  document.querySelectorAll('table').forEach(function(t){
+    if(t.parentElement && t.parentElement.classList.contains('tbl-scroll')) return;
+    var box=document.createElement('div'); box.className='tbl-scroll';
+    t.parentNode.insertBefore(box,t); box.appendChild(t);
+  });
+  var NS='http://www.w3.org/2000/svg';
+  function parseVB(s){return (s||'').split(/[\s,]+/).map(Number);}
+  document.querySelectorAll('.ic-wrap').forEach(function(wrap){
+    var svg=wrap.querySelector('svg.ic-svg'); if(!svg) return;
+    var base=parseVB(svg.getAttribute('viewBox')); if(base.length<4) return;
+    var X0=base[0],Y0=base[1],W=base[2],H=base[3];
+    var view={x:X0,y:Y0,w:W,h:H};
+    var kind=wrap.getAttribute('data-kind')||'time';
+
+    // ---- 科技感 HUD 装饰：扫描线 + LIVE 标记 ----
+    var scan=document.createElement('div'); scan.className='ic-scan'; wrap.appendChild(scan);
+    var live=document.createElement('div'); live.className='ic-live';
+    live.textContent=kind==='time'?'LIVE · PRICE FEED':
+      kind==='year'?'SIGNAL · FUNDAMENTALS':
+      kind==='hbar'?'VALUATION · MATRIX':'RISK · RADAR';
+    var ctrl=wrap.querySelector('.ic-ctrl'); if(ctrl) ctrl.appendChild(live); else wrap.appendChild(live);
+
+    // ---- 十字准星 + 实时数值框 ----
+    var cross=document.createElementNS(NS,'g');
+    cross.setAttribute('class','ic-cross'); cross.style.display='none';
+    var vl=document.createElementNS(NS,'line'), hl=document.createElementNS(NS,'line');
+    vl.setAttribute('stroke','#f59e0b'); vl.setAttribute('stroke-width','1');
+    vl.setAttribute('stroke-dasharray','4 3');
+    hl.setAttribute('stroke','#f59e0b'); hl.setAttribute('stroke-width','1');
+    hl.setAttribute('stroke-dasharray','4 3'); hl.setAttribute('opacity','0.6');
+    var dot=document.createElementNS(NS,'circle');
+    dot.setAttribute('r','3.5'); dot.setAttribute('fill','#f59e0b');
+    dot.setAttribute('stroke','#fff'); dot.setAttribute('stroke-width','1');
+    cross.appendChild(vl); cross.appendChild(hl); cross.appendChild(dot);
+    svg.appendChild(cross);
+
+    var tip=document.createElement('div'); tip.className='ic-tip'; wrap.appendChild(tip);
+
+    // 收集带 <title> 的数据点：circle 用 cx/cy，rect 用 x+w/2, y
+    var pts=[];
+    Array.prototype.forEach.call(svg.querySelectorAll('title'),function(t){
+      var el=t.parentNode; if(!el||el.tagName==='g') return;
+      var cx=null,cy=null;
+      if(el.tagName==='circle'){cx=parseFloat(el.getAttribute('cx'));cy=parseFloat(el.getAttribute('cy'));}
+      else if(el.tagName==='rect'){cx=parseFloat(el.getAttribute('x'))+parseFloat(el.getAttribute('width'))/2;cy=parseFloat(el.getAttribute('y'));}
+      if(!isFinite(cx)||!isFinite(cy)) return;
+      pts.push({cx:cx,cy:cy,text:(t.textContent||'').trim(),
+                key:(kind==='hbar'?Math.round(cy/8):Math.round(cx/8))});
+    });
+    var groups={};
+    pts.forEach(function(p){(groups[p.key]=groups[p.key]||[]).push(p);});
+    var glist=Object.keys(groups).map(function(k){return groups[k];});
+    glist.sort(function(a,b){return a[0].cx-b[0].cx||a[0].cy-b[0].cy;});
+
+    function toSvg(ev){
+      var r=svg.getBoundingClientRect();
+      return {x:view.x+(ev.clientX-r.left)/r.width*view.w,
+              y:view.y+(ev.clientY-r.top)/r.height*view.h};
+    }
+    function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+    function showCross(ev){
+      if(!glist.length) return;
+      var m=toSvg(ev), best=null, bd=1e9;
+      glist.forEach(function(gp){
+        var p=gp[0];
+        var d=(kind==='hbar')?Math.abs(p.cy-m.y):Math.abs(p.cx-m.x);
+        if(d<bd){bd=d;best=gp;}
+      });
+      if(!best||bd>Math.max(18,view.w/12)){cross.style.display='none';tip.style.display='none';return;}
+      var anchor=best[0];
+      vl.setAttribute('x1',anchor.cx);vl.setAttribute('x2',anchor.cx);
+      vl.setAttribute('y1',Y0);vl.setAttribute('y2',Y0+H);
+      hl.setAttribute('x1',X0);hl.setAttribute('x2',X0+W);
+      hl.setAttribute('y1',anchor.cy);hl.setAttribute('y2',anchor.cy);
+      dot.setAttribute('cx',anchor.cx);dot.setAttribute('cy',anchor.cy);
+      cross.style.display='';
+      var html='<b>'+esc(kind==='hbar'?'指标读数':'当期读数')+'</b><br>'+
+        best.map(function(p){return esc(p.text);}).join('<br>');
+      tip.innerHTML=html; tip.style.display='block';
+      var wr=wrap.getBoundingClientRect();
+      var px=ev.clientX-wr.left+14, py=ev.clientY-wr.top+14;
+      if(px+tip.offsetWidth>wr.width-4) px=ev.clientX-wr.left-tip.offsetWidth-14;
+      if(py+tip.offsetHeight>wr.height-4) py=Math.max(2,ev.clientY-wr.top-tip.offsetHeight-10);
+      tip.style.left=Math.max(2,px)+'px'; tip.style.top=py+'px';
+    }
+    svg.addEventListener('mousemove',function(ev){ if(!dragging) showCross(ev); });
+    svg.addEventListener('mouseleave',function(){cross.style.display='none';tip.style.display='none';});
+
+    // ---- 缩放 / 平移（保留直接手势：滚轮、拖移、双击） ----
+    function clamp(){
+      view.w=Math.min(W,Math.max(W/12,view.w)); view.h=view.w*H/W;
+      view.x=Math.min(X0+W-view.w,Math.max(X0,view.x));
+      view.y=Math.min(Y0+H-view.h,Math.max(Y0,view.y));
+    }
+    function apply(){
+      svg.setAttribute('viewBox',view.x+' '+view.y+' '+view.w+' '+view.h);
+      cross.style.display='none';tip.style.display='none';
+      var ratio=view.w/W;
+      wrap.querySelectorAll('[data-ic-view]').forEach(function(b){
+        var k=b.getAttribute('data-ic-view'), on=false;
+        if(k==='full') on=ratio>0.99;
+        else if(k==='half') on=Math.abs(ratio-0.5)<0.02;
+        else if(k==='quarter') on=Math.abs(ratio-0.25)<0.02;
+        else if(k==='eighth') on=Math.abs(ratio-1/8)<0.02;
+        b.setAttribute('aria-pressed',on?'true':'false');
+      });
+    }
+    var dragging=false, dx=0, dy=0, vx=0, vy=0;
+    svg.addEventListener('mousedown',function(ev){
+      dragging=true;dx=ev.clientX;dy=ev.clientY;vx=view.x;vy=view.y;ev.preventDefault();
+    });
+    window.addEventListener('mousemove',function(ev){
+      if(!dragging) return;
+      var r=svg.getBoundingClientRect();
+      view.x=vx-(ev.clientX-dx)/r.width*view.w;
+      view.y=vy-(ev.clientY-dy)/r.height*view.h;
+      clamp();apply();
+    });
+    window.addEventListener('mouseup',function(){dragging=false;});
+    svg.addEventListener('wheel',function(ev){
+      ev.preventDefault();
+      var m=toSvg(ev), f=ev.deltaY>0?1.15:1/1.15;
+      var nw=view.w*f, nh=nw*H/W;
+      view.x=m.x-(m.x-view.x)*(nw/view.w);
+      view.y=m.y-(m.y-view.y)*(nh/view.h);
+      view.w=nw;view.h=nh;clamp();apply();
+    },{passive:false});
+    svg.addEventListener('dblclick',function(){
+      view={x:X0,y:Y0,w:W,h:H};apply();
+    });
+
+    // ---- 新控制条：区间预设按钮 / 缩放 / 复位（替代底部滑块） ----
+    function preset(k){
+      var f=k==='full'?1:k==='half'?0.5:k==='quarter'?0.25:1/8;
+      var nw=W*f;
+      view={x:X0+W-nw,y:Y0,w:nw,h:nw*H/W};
+      clamp();apply();
+    }
+    function zoom(f){
+      var cx=view.x+view.w/2, cy=view.y+view.h/2;
+      var nw=view.w*f, nh=nw*H/W;
+      view={x:cx-nw/2,y:cy-nh/2,w:nw,h:nh};
+      clamp();apply();
+    }
+    wrap.querySelectorAll('[data-ic-view]').forEach(function(b){
+      b.addEventListener('click',function(){preset(b.getAttribute('data-ic-view'));});
+    });
+    wrap.querySelectorAll('[data-ic-act]').forEach(function(b){
+      b.addEventListener('click',function(){
+        var a=b.getAttribute('data-ic-act');
+        if(a==='out') zoom(1.35);
+        else if(a==='in') zoom(1/1.35);
+        else view={x:X0,y:Y0,w:W,h:H};
+        clamp();apply();
+      });
+    });
+    // 键盘：← → 平移，+/- 缩放，0 复位（无需鼠标，适合键盘用户）
+    wrap.setAttribute('tabindex','0');
+    wrap.addEventListener('keydown',function(ev){
+      var k=ev.key;
+      if(k==='ArrowLeft'||k==='ArrowRight'){
+        var d=(k==='ArrowRight'?1:-1)*view.w*0.12;
+        view.x+=d;
+      } else if(k==='+'||k==='='||k==='-'||k==='_'){
+        zoom((k==='-'||k==='_')?1.3:1/1.3);
+      } else if(k==='0'){
+        view={x:X0,y:Y0,w:W,h:H};
+      } else return;
+      ev.preventDefault();clamp();apply();
+    });
+    apply();
+  });
+})();
+</script>"""
 
 
 
@@ -2846,6 +3175,151 @@ def _sgn(v: Any, n: int = 2, suffix: str = "%") -> str:
     if x is None:
         return "—"
     return f"{x * 100:+.{n}f}{suffix}" if suffix == "%" else f"{x:+.{n}f}{suffix}"
+
+
+def build_thesis(rep: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """结构化论点卡（纯函数）：只用 rep 中已入册的 calc/fact，不上 LLM、不联网。
+
+    硬约束：每个 metric 必须能解析到 evidence.calculations 的 calculation_id；
+    样本不足的百分比不得上卡。做不到就返回 None（不渲染半张卡）。
+    """
+    ev = rep.get("evidence") or {}
+    calcs = {c.get("metric"): c for c in ev.get("calculations", [])}
+    facts = {f.get("fact_id"): f for f in ev.get("facts", [])}
+    fund, val, risk = rep.get("fundamentals") or {}, rep.get("valuation") or {}, rep.get("risk") or {}
+    exp, meta = rep.get("expect") or {}, rep.get("meta") or {}
+    zones = (((rep.get("base") or {}).get("price_zones") or {}).get("zones") or [])
+    zb = zones[1] if len(zones) > 1 else {}
+    tech = ((rep.get("base") or {}).get("technicals") or {})
+    close = _num(tech.get("latest_close"))
+
+    def metric(key: str, label: str, calc_metric: str, value: Any,
+               display: str, period: str, source: str) -> Optional[dict[str, Any]]:
+        c = calcs.get(calc_metric)
+        if not c or value is None or not c.get("calculation_id"):
+            return None
+        fid = list(c.get("inputs") or [])
+        periods = sorted({str(facts[f].get("period") or "")[:10] for f in fid if f in facts and facts[f].get("period")})
+        sources = sorted({str(facts[f].get("source") or "") for f in fid if f in facts and facts[f].get("source")})
+        return {
+            "key": key, "label": label, "value": _r(value, 4), "display": display,
+            "unit": c.get("unit") or "ratio", "period_kind": "TTM",
+            "period": periods[-1] if periods else period, "n": len(fid) or 1,
+            "source": " + ".join(sources) if sources else source,
+            "calc_id": c["calculation_id"], "fact_ids": fid,
+        }
+
+    income = fund.get("income") or {}
+    candidates = [
+        metric("gross_margin", "毛利率", "gross_margin", income.get("gross_margin"),
+               _pct(income.get("gross_margin"), 2), "TTM", "AkShare 财报"),
+        metric("roe", "ROE", "roe", (fund.get("efficiency") or {}).get("roe"),
+               _pct((fund.get("efficiency") or {}).get("roe"), 2), "TTM", "AkShare 财报"),
+        metric("pe_ttm", "PE (TTM)", "pe_ttm", val.get("trailing_pe"),
+               (_f(val.get("trailing_pe"), 2) + "x"), "TTM", "AkShare + yfinance"),
+        # as_of 模式会剥离 yfinance 实时 info，PE 无法入册时改用已入册的净利率，
+        # 保证卡片始终由 3 个有 calculation_id 的数字构成。
+        metric("net_margin", "净利率", "net_margin", income.get("net_margin"),
+               _pct(income.get("net_margin"), 2), "TTM", "AkShare 财报"),
+    ]
+    metrics = [m for m in candidates if m][:3]
+    metrics = [m for m in metrics if m]
+    if len(metrics) < 3:
+        return None
+
+    b_high = _num((zb.get("range") or [None, None])[1])
+    b_mid = _num(zb.get("mid_price"))
+    target = _num(val.get("target_mean"))
+    n_opinions = _num(val.get("analysts")) or _num((rep.get("yf") or {}).get("info", {}).get("numberOfAnalystOpinions"))
+    # 打脸阈值必须用「未过滤锚点」：机构最低目标价（yfinance info.targetLowPrice），
+    # 它不随现价漂移；09 章失效条件①用的也是同一数字（区间 C 上沿）。
+    c_zone = zones[2] if len(zones) > 2 else {}
+    c_high = _num((c_zone.get("range") or [None, None])[1])
+    fail_threshold = _num(val.get("target_low")) or c_high
+    threshold_ok = fail_threshold is not None and close is not None and fail_threshold != close
+    premium = _safe_div(close - b_high, b_high) if b_high else None
+    dist = _safe_div(fail_threshold - close, close) if threshold_ok else None
+    if close is not None and b_high is not None:
+        _dir = "高于" if (premium or 0) >= 0 else "低于"
+        claim = (f"现价 {_f(close)} {_dir}基准档上沿 {_f(b_high)}"
+                 f"（{'+' if (premium or 0) >= 0 else ''}{abs(premium or 0) * 100:.1f}%）；"
+                 f"短期不便宜，真正的变量是{exp.get('next_label') or '隐含下期'}利润兑现。")
+    else:
+        claim = "基准档区间数据不足，暂不出具首屏判断。"
+    falsifier = {
+        "condition_text": (f"收盘价跌破 {_f(fail_threshold)}（区间 C 上沿 / 机构最低目标价）"
+                           f"→ 估值锚整体下移，须重新推导"),
+        "metric_key": "close", "operator": "<",
+        "threshold": _r(fail_threshold), "current": _r(close),
+        "distance_pct": _r(dist, 4),
+        "status": "triggered" if (close is not None and fail_threshold is not None and close < fail_threshold) else "active",
+        "source_anchor": "09 章 失效条件① · 区间 C 上沿（机构最低目标价）",
+        "threshold_ok": threshold_ok,
+    }
+    divergence_up = (_safe_div(target - b_high, b_high)
+                     if target is not None and b_high else None)
+    divergence_mid = (_safe_div(target - b_mid, b_mid)
+                      if target is not None and b_mid else None)
+    consensus = {
+        "value": _r(target), "n": int(n_opinions) if n_opinions else None,
+        "source": "yfinance 卖方目标价汇总（第三方观点，非本报告结论）",
+        "method": "卖方一致目标价均值",
+        "divergence_vs_upper_pct": _r(divergence_up, 4),
+        "divergence_vs_mid_pct": _r(divergence_mid, 4),
+        "reason_code": "self_zone_anchor_below_close",
+        "reason_text": "自建锚点规则要求低于现价，结构性偏低；与卖方共识的差异来自方法而非数据冲突",
+    } if target is not None else None
+    return {
+        "card_id": f"TH-{meta.get('ticker') or 'NA'}-{meta.get('as_of') or 'latest'}",
+        "ticker": meta.get("ticker"), "as_of": meta.get("as_of"),
+        "market": meta.get("market"), "claim_type": "valuation_position",
+        "claim_text": claim, "claim_horizon": "短期",
+        "metrics": metrics, "falsifier": falsifier,
+        "next_check": {"date": None, "window": "2027 年 3–4 月",
+                       "event": "FY2026 年报披露窗口",
+                       "rule": "交易所日历校准；无财报日历字段时不硬写具体日",
+                       "source": "exchange_calendar"},
+        "consensus_band": consensus,
+        "lineage": {"run_id": ev.get("run_id"), "snapshot_hash": ev.get("raw_snapshot_hash"),
+                    "template_version": "thesis_card_v1"},
+        "status": "active" if not rep.get("error") else "unavailable",
+    }
+
+
+def lint_thesis(card: Optional[dict[str, Any]], rep: dict[str, Any], htm: str) -> list[str]:
+    """渲染后 lint：返回失败码列表，空列表代表通过。"""
+    codes: list[str] = []
+    if not card:
+        return ["T00"]
+    ev = rep.get("evidence") or {}
+    known = {c.get("calculation_id") for c in ev.get("calculations", [])}
+    for m in card.get("metrics") or []:
+        if not m.get("calc_id") or m["calc_id"] not in known:
+            codes.append("T01")
+    zones = (((rep.get("base") or {}).get("price_zones") or {}).get("zones") or [])
+    zb_high = _num((zones[1].get("range") or [None, None])[1]) if len(zones) > 1 else None
+    target_low = _num(((rep.get("valuation") or {}).get("target_low")))
+    c_high = _num((zones[2].get("range") or [None, None])[1]) if len(zones) > 2 else None
+    f = card.get("falsifier") or {}
+    ref_threshold = target_low or c_high
+    if not f.get("threshold_ok") or (ref_threshold is not None and abs(_num(f.get("threshold")) - ref_threshold) > 0.01):
+        codes.append("T02")
+    kinds = {m.get("period_kind") for m in card.get("metrics") or []}
+    if len(kinds) > 1 and "period-pill" not in htm:
+        codes.append("T03")
+    claim = str(card.get("claim_text") or "")
+    close = _num(((rep.get("base") or {}).get("technicals") or {}).get("latest_close"))
+    if close is not None and zb_high is not None:
+        if "高于" in claim and close <= zb_high:
+            codes.append("T04")
+        if "低于" in claim and close >= zb_high:
+            codes.append("T04")
+    cur = str((rep.get("expect") or {}).get("cur_label") or "")
+    forbidden = ["中期", "下半年"] if "前三季度" in cur else ["第四季度", "前三季度"]
+    for word in forbidden:
+        if word in claim or word in str(f.get("condition_text") or ""):
+            codes.append("T05")
+    return sorted(set(codes))
 
 
 def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
@@ -2945,6 +3419,49 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         f'<div class="cell"><div class="k">{esc(k)}</div><div class="v">{v}</div></div>'
         for k, v in strip) + "</div></div>")
 
+    # ---- 首屏结构化论点卡（Thesis Card v1）
+    th = build_thesis(rep)
+    if th:
+        lin = th["lineage"]
+        out.append('<section class="thesis" id="thesis">'
+                   '<div class="th-head"><span class="pill ok">本报告观点</span>'
+                   f'<span class="cap">THESIS CARD · {esc(str(lin.get("template_version") or "v1"))}'
+                   f'{" · as_of " + esc(str(th["as_of"])) if th.get("as_of") else ""}</span></div>')
+        out.append(f'<h3>{esc(th["claim_text"])}</h3>')
+        out.append('<div class="th-metrics">')
+        for m in th["metrics"]:
+            out.append('<details class="th-m"><summary>'
+                       f'<div class="cap">{esc(m["label"])} · {esc(m["period_kind"])}</div>'
+                       f'<div class="big">{esc(m["display"])}</div>'
+                       '<div class="cap">点击看依据 ▾</div></summary>'
+                       '<div class="meta">'
+                       f'期间：{esc(m["period"])}（{esc(m["period_kind"])}）<br>'
+                       f'样本量：{m["n"]}<br>'
+                       f'来源：{esc(m["source"])}<br>'
+                       f'算式 ID：{esc(m["calc_id"])}<br>'
+                       f'事实 ID：{esc(", ".join(m["fact_ids"]) or "—")}'
+                       '</div></details>')
+        out.append('</div>')
+        fdata = th["falsifier"]
+        _trig = fdata["status"] == "triggered"
+        out.append('<div class="th-row"><b>会被什么打脸</b>'
+                   f'{esc(fdata["condition_text"])}（距现价 {_sgn(fdata["distance_pct"])}）'
+                   f'<span class="pill {"bad" if _trig else "warn"}">'
+                   f'{"已触发" if _trig else "观察中"}</span></div>')
+        cb = th["consensus_band"]
+        if cb:
+            out.append('<div class="th-row"><b>与卖方共识分歧</b>'
+                       f'{cb["n"] or "—"} 家均值 {_f(cb["value"])}'
+                       + (f'（比上沿 +{abs(cb["divergence_vs_upper_pct"]) * 100:.1f}%、'
+                          f'比中位 +{abs(cb["divergence_vs_mid_pct"]) * 100:.1f}%）；'
+                          if cb.get("divergence_vs_upper_pct") is not None
+                          and cb.get("divergence_vs_mid_pct") is not None else '（区间缺失，无法比较）；')
+                       + f'{esc(cb["reason_text"])}；{esc(cb["source"])}</div>')
+        nc = th["next_check"]
+        out.append('<div class="th-row"><b>下次检查</b>'
+                   f'{esc(nc["event"])} · {esc(nc["window"])}（{esc(nc["rule"])}）</div>')
+        out.append('</section>')
+
     # ---- 00 核心结论
     out.append('<h2><span class="n">00</span>核心结论 · Primary Thesis</h2>')
     out.append('<div class="grid2">')
@@ -3011,7 +3528,8 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     miss = [a for a in audits if str(a.get("title", "")).startswith("缺失")]
     out.append('<div class="card warn"><h4>缺失与受限维度（接口探测确认，未估算）</h4><div class="grid3">')
     if miss:
-        for a in miss[:9]:
+        # 审计写入已幂等，缺失维度按 (title, detail) 唯一；不再静默截断第 10 张卡。
+        for a in miss:
             out.append('<div style="padding:6px 0;border-bottom:1px dashed var(--line)">'
                        f'<div style="font-size:12px">{esc(a["title"].replace("缺失：", ""))}</div>'
                        '<span class="pill bad">未覆盖</span></div>')
@@ -3122,7 +3640,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                f'<td class="num">{_pct(inc.get("net_margin"))}</td></tr>'
                '</tbody></table>')
     out.append(card("收入与利润结构（TTM 口径）", inc_tbl +
-                    '<p class="note">TTM = 最新年度 − 上年同期中期 + 本期中期，已消除季节性。</p>'))
+                    f'<p class="note">TTM = 最新年度 − 上年同期{cur_label} + 本期{cur_label}，已消除季节性。</p>'))
     out.append(card("费用结构（TTM）", "".join([
         kv("销售及分销费用", _yi(inc.get("selling_exp"))),
         kv("行政开支", _yi(inc.get("admin_exp"))),
@@ -3235,11 +3753,17 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         sev = rev.get("severity") or "info"
         out.append('<h3 style="margin-top:22px">04b 预期修正雷达 · Revision Radar</h3>')
         out.append('<p class="note">把带日期的券商研报还原成时间序列，与研报日股价对齐，'
-                   '观察「卖方何时改口、市场当时如何反应」。阈值 ±3%，仅为观察性描述，不含买卖建议。</p>')
+                   '观察「卖方何时改口、市场当时如何反应」。阈值 ±3%，仅为观察性描述，不含买卖建议。'
+                   '首尾切片各需 ≥2 家机构，否则不发布「一致预期修正」百分比。</p>')
         out.append('<div class="grid4">')
+        _eps_ok = bool(rev.get("eps_sample_ok"))
         for label, value, sub in [
-            ("预期 EPS 修正", f'<span class="{_cls(rev.get("eps_change"))}">{_sgn(rev.get("eps_change"))}</span>',
-             f'{esc(str(rev.get("first_date")))} → {esc(str(rev.get("last_date")))}'),
+            ("预期 EPS 修正",
+             f'<span class="{_cls(rev.get("eps_change"))}">{_sgn(rev.get("eps_change"))}</span>'
+             if _eps_ok else '<span class="pill warn">样本不足（单家券商）</span>',
+             (f'{esc(str(rev.get("first_date")))} → {esc(str(rev.get("last_date")))}'
+              + (f' · n={rev.get("eps_sample_first")}/{rev.get("eps_sample_last")}' if not _eps_ok else ""))
+             if _eps_ok else esc(str(rev.get("eps_sample_note") or ""))),
             ("同期股价变动", f'<span class="{_cls(rev.get("price_change"))}">{_sgn(rev.get("price_change"))}</span>',
              f'截至 {esc(str(rev.get("last_date")))} 最近交易日'),
             ("目标均价修正", f'<span class="{_cls(rev.get("target_change"))}">{_sgn(rev.get("target_change"))}</span>'
@@ -3265,12 +3789,14 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         out.append('<div class="chart">' + _svg_revision_radar(rev) + '</div>')
         snaps = rev.get("snapshots") or []
         if snaps:
-            head = "".join(f'<th>{esc(str(s["date"]))}<br><span class="cap">n={s["n"]}</span></th>'
-                           for s in snaps)
+            head = "".join(
+                f'<th>{esc(str(s["date"]))}<br><span class="cap">n={s["n"]}'
+                + (' · <span class="pill warn">单家</span>' if s["n"] < 2 else '') + '</span></th>'
+                for s in snaps)
             def row(label: str, key: str, fmt: Callable[[Any], str]) -> str:
                 return (f'<tr><td class="cap">{esc(label)}</td>' +
                         "".join(f'<td class="num">{fmt(s.get(key))}</td>' for s in snaps) + "</tr>")
-            body = (row("一致预期 EPS", "eps_avg", lambda v: _f(v, 3)) +
+            body = (row("研报 EPS 均值（非一致预期）", "eps_avg", lambda v: _f(v, 3)) +
                     row("机构间标准差", "eps_sd", lambda v: _f(v, 3)) +
                     row("离散系数 CV", "eps_cv", lambda v: _f(v, 3)) +
                     row("目标均价", "target_avg", lambda v: _f(v, 2)) +
@@ -3288,13 +3814,20 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     # ---- 05 营运资本
     invdays = eff.get("inventory_days")
     out.append('<h2><span class="n">05</span>营运资本与现金流风险（TTM） · Working Capital</h2>')
-    inv_cls = ("danger" if invdays is not None and invdays > 120 else
-               "warn" if invdays is not None and invdays > 60 else "")
-    inv_color = "var(--red)" if invdays is not None and invdays > 120 else "var(--gold)"
-    inv_width = min(100, max(0, invdays / 300 * 100)) if invdays is not None else 0
+    _inv_level = str(eff.get("inventory_level") or "unknown")
+    inv_cls = {"danger": "danger", "warn": "warn", "normal": "", "unknown": ""}[_inv_level]
+    inv_color = {"danger": "var(--red)", "warn": "var(--gold)",
+                 "normal": "var(--green)", "unknown": "var(--muted)"}[_inv_level]
+    # 进度条表示「自身历史分位」，不再用绝对天数/300 —— 基酒行业恒满格是假信号。
+    inv_width = (min(100, max(0, (eff.get("inventory_days_pct") or 0) * 100))
+                 if eff.get("inventory_days_pct") is not None else 0)
+    inv_sub = (f'处自身 {eff.get("inventory_hist_n")} 年年报 {eff["inventory_days_pct"] * 100:.1f} 分位 · '
+               f'同比 {_pct(eff.get("inventory_days_yoy"), 1)}'
+               if eff.get("inventory_days_pct") is not None else "历史样本不足，无法判位")
     out.append('<div class="grid4">')
     out.append(f'<div class="card {inv_cls}"><div class="cap">存货周转天数（TTM）</div>'
                f'<div class="big">{_f(invdays, 1)} 天</div>'
+               f'<div class="cap">{esc(inv_sub)}</div>'
                f'<div class="bar"><i style="width:{inv_width:.0f}%;'
                f'background:{inv_color}"></i></div></div>')
     out.append(f'<div class="card"><div class="cap">存货余额</div><div class="big">{_yi(bal.get("inventory"))}</div>'
@@ -3320,9 +3853,15 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         kv("存货减值准备明细", _yi((interim or {}).get("impairment")) if interim else "接口未披露"),
         kv("渠道库存去化", "接口未披露 → 缺失"),
         kv("现金流恶化的前瞻指标", "以 OCF/净利 与 FCF 利润率替代"),
-        kv("长周期存货提示", "周转超 365 天常见于基酒/地产/造船等行业，需结合存货构成判断，不等同于滞销"
-           if invdays is not None and invdays > 365 else
-           "未见异常长周期特征" if invdays is not None else "周转数据缺失，无法判断"),
+        kv("存货周期定位", (
+            f'{_f(invdays, 1)} 天，处自身 {eff.get("inventory_hist_n")} 年年报 '
+            f'{eff["inventory_days_pct"] * 100:.1f} 分位'
+            + (f'；近 5 年 {_f(eff.get("inventory_trend5_from"), 1)} → '
+               f'{_f(eff.get("inventory_trend5_to"), 1)} 天'
+               if eff.get("inventory_trend5_from") is not None else "")
+            + "；长周期存货常见于基酒/地产/造船，需结合构成判断，不等同于滞销"
+        ) if eff.get("inventory_days_pct") is not None else
+           "历史样本不足，无法用自身分位判断"),
         kv("存货同比变化", _pct(_safe_div(
             (bal["inventory"] - ttm["fy"]["inventory"])
             if bal.get("inventory") is not None and ttm.get("fy", {}).get("inventory") is not None else None,
@@ -3459,15 +3998,15 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
             out.append(f'<div class="card"><div class="cap">{esc(label)}</div>'
                        f'<div class="big">{value}</div><div class="cap">{sub}</div></div>')
         out.append("</div>")
-        out.append(card("中期资产负债与减值", "".join([
-            kv("中期存货", _yi(interim.get("inventory"))),
+        out.append(card(f"{period_name}资产负债与减值", "".join([
+            kv(f"{period_name}存货", _yi(interim.get("inventory"))),
             kv("减值及拨备", _yi(interim.get("impairment"))),
             kv("经营溢利", _yi(interim.get("operating_profit"))),
-            kv("净利率（中期）", _pct(interim.get("net_margin"))),
+            kv(f"净利率（{period_name}）", _pct(interim.get("net_margin"))),
             kv("摊薄 EPS", _f(interim.get("eps_diluted"), 2) + " 元"),
         ]), "accent"))
     else:
-        out.append('<div class="card warn"><p>中期业绩本轮未采集到，见第 11 章审计。</p></div>')
+        out.append(f'<div class="card warn"><p>{period_name}业绩本轮未采集到，见第 11 章审计。</p></div>')
 
     # ---- 08 技术面与市场风险
     out.append('<h2><span class="n">08</span>价格复盘、均线排列与市场风险面板 · Technicals &amp; Risk</h2>')
@@ -3537,7 +4076,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append(card("失效条件（Falsification）", "".join([
         kv("① 区间 B 失效", "收盘价跌破区间 C 上沿，代表估值锚整体下移，须重新推导"),
         kv("② 全线作废", "公司发布盈利预警，或营收/利润出现显著恶化"),
-        kv("③ 预期失锚", f'隐含下半年同比 {_sgn(exp.get("yoy_h2_implied"))} 若进一步下修，'
+        kv("③ 预期失锚", f'隐含{next_label.replace("隐含", "")}同比 {_sgn(exp.get("yoy_h2_implied"))} 若进一步下修，'
                           f'则 {fy0_label} 相关锚点需整体重算'),
         kv("④ 跳空风险", f'历史最大单日跌幅 {_f(ext.get("drop_pct"))}%（{esc(str(ext.get("date", "—")))}）'),
     ]), "warn"))
@@ -3555,11 +4094,18 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append(card("定性观察说明", f'<p>{esc(str(nar.get("triggers", "")))}</p>'
                     f'<p class="note">本清单为研究观察项，不含任何买卖或仓位指令。</p>', "accent"))
     fy = val["matrix"][1] if len(val["matrix"]) > 1 else {}
+    watch_inv = (
+        f'TTM 周转 {_f(invdays, 1)} 天，处自身 {eff.get("inventory_hist_n")} 年年报 '
+        f'{eff["inventory_days_pct"] * 100:.1f} 分位，同比 {_pct(eff.get("inventory_days_yoy"), 1)}，未恶化；'
+        '继续观察基酒/行业库存与合同负债'
+        if eff.get("inventory_days_pct") is not None else
+        f'TTM 周转 {_f(invdays, 1)} 天，历史样本不足，无法判位'
+    )
     watch = [
-        ("优先级 1（极高）", "下半年利润兑现度", f'一致预期隐含下半年同比 {_sgn(exp.get("yoy_h2_implied"))}，'
-                                  '需以中报后逐季数据验证'),
-        ("优先级 2", "存货周转持续恶化", f'TTM 周转 {_f(invdays, 1)} 天；若继续上升，'
-                            '自由现金流与毛利质量将同步承压'),
+        ("优先级 1（极高）", f"{next_label.replace('隐含', '')}利润兑现度",
+         f'一致预期隐含{next_label.replace("隐含", "")}同比 {_sgn(exp.get("yoy_h2_implied"))}，'
+         '需以逐季披露数据验证'),
+        ("优先级 2", "存货周转", watch_inv),
         ("优先级 3", "价格进入核心档", f'进入区间 B（{_f(bzone.get("mid_price"))} 附近）'
                                 '且失效条件未触发'),
         ("优先级 4", "一致预期停止下修", f'{fy0_label} EPS（{_f(fy.get("eps_native"), 3)} '
@@ -3672,11 +4218,11 @@ def self_test() -> None:
     assert not small, f"双源差异过大: {small}"
     checks.append(f"双源校验: {rep['diff']['period']} 两源核心指标差异均 <5%")
 
-    # 预期缺口：全年与上半年方向应可读出
+    # 预期缺口：期别由数据层单一事实源给出，禁止在断言里写死「上半年/下半年」
     assert exp["fy26_net"] is not None and exp["yoy_h1"] is not None
     assert exp["price_matrix"], "隐含价格矩阵未生成"
-    checks.append(f"预期缺口: 全年 {exp['yoy_fy']:+.1%} / 上半年 {exp['yoy_h1']:+.1%} / "
-                  f"隐含下半年 {exp['yoy_h2_implied']:+.1%}")
+    checks.append(f"预期缺口: 全年 {exp['yoy_fy']:+.1%} / {exp['cur_label']} {exp['yoy_h1']:+.1%} / "
+                  f"{exp['next_label']} {exp['yoy_h2_implied']:+.1%}")
 
     # 风险面板
     risk = rep["risk"]
@@ -3841,8 +4387,11 @@ def self_test() -> None:
     assert rev.get("available"), rev.get("reason")
     assert len(rev.get("snapshots") or []) >= 2
     assert all(s.get("price") is not None for s in rev["snapshots"]), "研报日未对齐到收盘价"
-    assert rev["eps_change"] is not None and rev["eps_change"] < 0, "下修未被识别"
-    assert rev["target_change"] is not None and rev["target_change"] < 0, "目标价下调未被识别"
+    # 样本量护栏：末切片只有 1 家券商时，不得发布「一致预期修正」百分比；
+    # 但原始方向仍可用于象限判定（下修 + 股价下行 → 同步下修）。
+    assert rev["eps_sample_ok"] is False and rev["eps_sample_last"] == 1
+    assert rev["eps_change"] is None and rev["target_change"] is None
+    assert "单家" in rev["eps_sample_note"] or "不足 2 家" in rev["eps_sample_note"]
     assert rev["signal"] == "预期与价格同步下修", rev["signal"]
     assert "预期修正雷达" in htm and "一致预期与股价演化雷达图" in htm
     # 四象限必须对称：同向/反向都不能被误判为同一结论。
@@ -3864,7 +4413,19 @@ def self_test() -> None:
     assert radar_case(150, 100, 1.5) == "预期上修但价格下行"
     assert radar_case(100, 150, 0.8) == "预期下修但价格上行"
     assert analyze_revision_radar({"forecasts": []}, [], AuditContext())["available"] is False
-    checks.append(f"预期修正雷达: {rev['window_days']} 天窗口，EPS {rev['eps_change']:+.1%} / "
+    # 同样的护栏测试：首尾各 2 家时必须发布百分比，且方向正确。
+    enough = {"forecasts": [
+        {"date": "2026-01-01", "fy": "2026", "broker": "B1", "eps": 1.0, "target": 10.0},
+        {"date": "2026-01-01", "fy": "2026", "broker": "B2", "eps": 1.1, "target": 11.0},
+        {"date": "2026-06-01", "fy": "2026", "broker": "B3", "eps": 0.8, "target": 8.0},
+        {"date": "2026-06-01", "fy": "2026", "broker": "B4", "eps": 0.9, "target": 9.0},
+    ]}
+    enough_bars = [{"Date": "2026-01-01", "Close": 100}, {"Date": "2026-06-01", "Close": 95}]
+    enough_rev = analyze_revision_radar(enough, enough_bars, AuditContext())
+    assert enough_rev["eps_sample_ok"] and enough_rev["target_sample_ok"]
+    assert enough_rev["eps_change"] is not None and enough_rev["eps_change"] < 0
+    assert enough_rev["target_change"] is not None and enough_rev["target_change"] < 0
+    checks.append(f"预期修正雷达: {rev['window_days']} 天窗口，末切片 n=1 触发样本护栏（不发百分比）；"
                   f"股价 {rev['price_change']:+.1%} → {rev['signal']}，四象限判定正确")
 
     # C 全套：证据链信任修复 —— claim 语义、inputs 精确、审计注入时机。

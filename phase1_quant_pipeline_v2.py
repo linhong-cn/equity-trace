@@ -50,8 +50,20 @@ class AuditContext:
         self.items: list[AuditItem] = []
 
     def add(self, title: str, detail: str, severity: str = "medium") -> None:
+        """幂等写入：同一 (title, detail) 只保留一条，严重级取最高。
+
+        缓存回放 + 重新探测会让同一条审计被写两遍（例如「缺失：分部/区域」），
+        直接 append 会把 13 条唯一审计灌水成 24 条，并让 01 章缺失卡重复。
+        """
+        detail = str(detail)
+        rank = {"info": 0, "medium": 1, "high": 2}
+        for item in self.items:
+            if item.title == title and item.detail == detail:
+                if rank.get(severity, 1) > rank.get(item.severity, 1):
+                    item.severity = severity
+                return
         self.items.append(
-            AuditItem(code=f"A{len(self.items) + 1:02d}", title=title, detail=str(detail), severity=severity)
+            AuditItem(code=f"A{len(self.items) + 1:02d}", title=title, detail=detail, severity=severity)
         )
 
     def dump(self) -> list[dict[str, Any]]:
