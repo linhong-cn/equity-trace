@@ -337,8 +337,10 @@ input:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 
 .segment button:hover:not(.on){color:var(--blue);}
 .market-hint{font-size:11px;color:var(--muted);}
 .opts{display:flex;gap:22px;align-items:center;margin-top:16px;flex-wrap:wrap;}
-.check{display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;}
-.check input{width:auto;}
+.check{display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;cursor:pointer;}
+.check input{width:auto;accent-color:var(--blue);cursor:pointer;}
+.check .ic{width:16px;height:16px;color:var(--muted);}
+.check:hover .ic{color:var(--blue);}
 .llm-box{display:none;grid-template-columns:1fr 1fr 1.3fr;gap:12px;margin-top:12px;}
 .llm-box.on{display:grid;}
 .llm-box.key-on{grid-template-columns:1fr 1fr 1.15fr 1.35fr;}

@@ -2267,15 +2267,18 @@ def _demo_brokers() -> dict[str, Any]:
 def _svg_price_volume(series: list[dict[str, Any]]) -> str:
     if not series:
         return '<p class="cap">近 10 日行情缺失，未绘图。</p>'
-    w, h, l, r, top, bottom = 680, 190, 46, 46, 14, 28
+    w, h, l, r, top, bottom = 680, 206, 52, 52, 24, 30
     plot_w, plot_h = w - l - r, h - top - bottom
-    closes = [_num(s.get("close")) for s in series]
-    closes = [c for c in closes if c is not None] or [0.0]
+    pairs = [(i, _num(s.get("close"))) for i, s in enumerate(series)]
+    pairs = [(i, c) for i, c in pairs if c is not None] or [(0, 0.0)]
+    closes = [c for _, c in pairs]
     vols = [_num(s.get("volume")) or 0 for s in series]
     lo, hi = min(closes), max(closes)
-    pad = (hi - lo) * 0.12 or max(hi * 0.02, 1)
+    pad = (hi - lo) * 0.12 or max(abs(hi) * 0.02, 1)
     lo, hi = lo - pad, hi + pad
     max_vol = max(vols) or 1
+    vol_top = top + plot_h * 0.70
+    vol_h = top + plot_h - vol_top
 
     def x(i: int) -> float:
         return l + (i + 0.5) * plot_w / len(series)
@@ -2284,23 +2287,72 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
         return top + (hi - v) / (hi - lo) * plot_h
 
     parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="近10日量价双轴图">']
+    parts.append(f'<rect x="{l}" y="{vol_top:.1f}" width="{plot_w}" height="{vol_h:.1f}" '
+                 'fill="rgba(148,163,184,.05)"/>')
     for g in range(4):
         gy = top + g * plot_h / 3
         gv = hi - g * (hi - lo) / 3
         parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
-                     f'stroke="rgba(148,163,184,.28)" stroke-width="1"/>'
-                     f'<text x="{l-6}" y="{gy+4:.1f}" fill="#94a3b8" font-size="10" text-anchor="end">{gv:.1f}</text>')
+                     'stroke="rgba(148,163,184,.32)" stroke-width="1"/>'
+                     f'<text x="{l-6}" y="{gy+3.5:.1f}" fill="#94a3b8" font-size="9" '
+                     f'text-anchor="end">{gv:.2f}</text>')
+    for g in range(3):
+        gy = top + (g + 0.5) * plot_h / 3
+        parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
+                     'stroke="rgba(148,163,184,.16)" stroke-width="1" stroke-dasharray="2 4"/>')
+    parts.append(f'<line x1="{l}" y1="{vol_top:.1f}" x2="{w-r}" y2="{vol_top:.1f}" '
+                 'stroke="rgba(148,163,184,.30)" stroke-width="1" stroke-dasharray="3 3"/>')
     for i, s in enumerate(series):
-        ch = (vols[i] / max_vol) * 42
-        color = "#ef4444" if (_num(s.get("pct_change")) or 0) > 0 else "#22c55e"
-        parts.append(f'<rect x="{x(i)-6:.1f}" y="{h-bottom-ch:.1f}" width="12" height="{ch:.1f}" '
-                     f'fill="{color}" opacity="0.45"/>')
-        parts.append(f'<text x="{x(i):.1f}" y="{h-8}" fill="#94a3b8" font-size="9" text-anchor="middle">'
-                     f'{_e(str(s.get("date", ""))[5:])}</text>')
-    pts = " ".join(f"{x(i):.1f},{y(c):.1f}" for i, c in enumerate(closes))
-    parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2"/>')
-    for i, c in enumerate(closes):
-        parts.append(f'<circle cx="{x(i):.1f}" cy="{y(c):.1f}" r="2.5" fill="#38bdf8"/>')
+        ch = (vols[i] / max_vol) * vol_h * 0.86
+        pct = _num(s.get("pct_change")) or 0.0
+        up = pct > 0
+        color = "#ef4444" if up else "#22c55e"
+        word = "涨" if up else "跌" if pct < 0 else "平"
+        tip = (f'{_e(str(s.get("date", "")))} · 成交量 {vols[i]:,.0f} · '
+               f'{word} {pct:+.2f}%')
+        parts.append(f'<rect x="{x(i)-6:.1f}" y="{top+plot_h-ch:.1f}" width="12" height="{ch:.1f}" '
+                     f'rx="1.5" fill="{color}" opacity="0.42"><title>{tip}</title></rect>')
+        parts.append(f'<text x="{x(i):.1f}" y="{h-9}" fill="#94a3b8" font-size="9" '
+                     f'text-anchor="middle">{_e(str(s.get("date", ""))[5:])}</text>')
+    area = ('M' + f'{x(pairs[0][0]):.1f},{top+plot_h:.1f} L' +
+            ' L'.join(f'{x(pi):.1f},{y(c):.1f}' for pi, c in pairs) +
+            f' L{x(pairs[-1][0]):.1f},{top+plot_h:.1f} Z')
+    parts.append(f'<path d="{area}" fill="#38bdf8" fill-opacity="0.10" stroke="none"/>')
+    pts = " ".join(f"{x(pi):.1f},{y(c):.1f}" for pi, c in pairs)
+    parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2.2" '
+                 'stroke-linejoin="round"/>')
+    last_y = y(closes[-1])
+    parts.append(f'<line x1="{l}" y1="{last_y:.1f}" x2="{w-r}" y2="{last_y:.1f}" '
+                 'stroke="#38bdf8" stroke-width="1" stroke-dasharray="6 4" opacity="0.55"/>'
+                 f'<text x="{w-r-4}" y="{last_y-5:.1f}" fill="#e5e7eb" font-size="9" '
+                 f'text-anchor="end">最新 {closes[-1]:.2f}</text>')
+    if len(pairs) > 1:
+        idxs = {pairs[0][0], pairs[-1][0],
+                max(pairs, key=lambda t: t[1])[0], min(pairs, key=lambda t: t[1])[0]}
+    else:
+        idxs = {pairs[0][0]}
+    for pi, c in pairs:
+        s = series[pi]
+        pct = _num(s.get("pct_change")) or 0.0
+        tip = (f'{_e(str(s.get("date", "")))} · 收盘价 {c:.2f} 元 · '
+               f'涨跌 {pct:+.2f}% · 成交量 {vols[pi]:,.0f}')
+        if pi in idxs:
+            parts.append(f'<circle cx="{x(pi):.1f}" cy="{y(c):.1f}" r="3" fill="#38bdf8" '
+                         'stroke="#0ea5e9" stroke-width="0.8">'
+                         f'<title>{tip}</title></circle>')
+        else:
+            parts.append(f'<circle cx="{x(pi):.1f}" cy="{y(c):.1f}" r="6" fill="#38bdf8" '
+                         f'fill-opacity="0"><title>{tip}</title></circle>')
+        if pi not in idxs:
+            continue
+        anchor = "start" if pi == pairs[0][0] else "end" if pi == pairs[-1][0] else "middle"
+        ty = y(c) - 9
+        if ty < top + 8:
+            ty = y(c) + 14
+        parts.append(f'<text x="{x(pi):.1f}" y="{ty:.1f}" fill="#e5e7eb" font-size="9" '
+                     f'text-anchor="{anchor}">{c:.2f} 元</text>')
+    parts.append(f'<text x="{l}" y="{top-8}" fill="#94a3b8" font-size="9">收盘价(元)</text>')
+    parts.append(f'<text x="{l}" y="{vol_top-4:.1f}" fill="#94a3b8" font-size="8">成交量</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -2310,7 +2362,7 @@ def _svg_multi_year(rows: list[dict[str, Any]]) -> str:
     rows = [r for r in rows if _num(r.get("revenue")) is not None]
     if len(rows) < 2:
         return '<p class="cap">年度期数不足，未绘制趋势图。</p>'
-    w, h, l, r, top, bottom = 680, 240, 58, 52, 18, 34
+    w, h, l, r, top, bottom = 680, 246, 58, 54, 22, 36
     plot_w, plot_h = w - l - r, h - top - bottom
     base_y = top + plot_h
     max_v = max(max(_num(x.get("revenue")) or 0, _num(x.get("net_income")) or 0) for x in rows) or 1
@@ -2349,36 +2401,66 @@ def _svg_multi_year(rows: list[dict[str, Any]]) -> str:
         gv = max_v * (1 - g / 3)
         gm_tick = gm_hi - g * (gm_hi - gm_lo) / 3
         parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
-                     f'stroke="rgba(148,163,184,.22)"/>'
-                     f'<text x="{l-8}" y="{gy+4:.1f}" fill="#94a3b8" font-size="9" text-anchor="end">'
-                     f'{gv/100:,.0f}亿</text>'
-                     f'<text x="{w-r+4}" y="{gy+3:.1f}" fill="#a78bfa" font-size="8" '
+                     'stroke="rgba(148,163,184,.30)" stroke-width="1"/>'
+                     f'<text x="{l-8}" y="{gy+3.5:.1f}" fill="#94a3b8" font-size="9" '
+                     f'text-anchor="end">{gv/100:,.0f}亿</text>'
+                     f'<text x="{w-r+4}" y="{gy+3.5:.1f}" fill="#a78bfa" font-size="8" '
                      f'text-anchor="start">{_pct(gm_tick, 1)}</text>')
+    for g in range(3):
+        gy = top + (g + 0.5) * plot_h / 3
+        parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
+                     'stroke="rgba(148,163,184,.14)" stroke-width="1" stroke-dasharray="2 4"/>')
     for i, row in enumerate(rows):
         cx = l + slot * (i + 0.5)
         rv = _num(row.get("revenue")) or 0
         nv = max(0.0, _num(row.get("net_income")) or 0)
+        gm = _num(row.get("gross_margin"))
+        tip = (f'{_e(str(row.get("period", "")))} · 营业收入 {rv/100:,.1f} 亿元 · '
+               f'净利润 {nv/100:,.1f} 亿元' +
+               (f' · 毛利率 {_pct(gm, 1)}' if gm is not None else ''))
         parts.append(f'<rect x="{cx-bar_w-3:.1f}" y="{yv(rv):.1f}" width="{bar_w:.1f}" '
-                     f'height="{base_y-yv(rv):.1f}" rx="3" fill="#38bdf8" opacity="0.85"/>')
+                     f'height="{base_y-yv(rv):.1f}" rx="2.5" fill="#38bdf8" opacity="0.92">'
+                     f'<title>{tip}</title></rect>')
         parts.append(f'<rect x="{cx+3:.1f}" y="{yv(nv):.1f}" width="{bar_w:.1f}" '
-                     f'height="{base_y-yv(nv):.1f}" rx="3" fill="#f59e0b" opacity="0.9"/>')
+                     f'height="{base_y-yv(nv):.1f}" rx="2.5" fill="#f59e0b" opacity="0.78">'
+                     f'<title>{tip}</title></rect>')
+        parts.append(f'<text x="{cx-bar_w/2-3:.1f}" y="{yv(rv)-5:.1f}" fill="#e5e7eb" '
+                     f'font-size="8" text-anchor="middle">{rv/100:,.0f}亿</text>')
+        parts.append(f'<text x="{cx+bar_w/2+3:.1f}" y="{yv(nv)-5:.1f}" fill="#e5e7eb" '
+                     f'font-size="8" text-anchor="middle">{nv/100:,.0f}亿</text>')
         parts.append(f'<text x="{cx:.1f}" y="{base_y+16}" fill="#94a3b8" font-size="10" '
-                     f'text-anchor="middle">{_e(str(row["period"])[:4])}</text>')
-    pts, dots = [], []
+                     f'text-anchor="middle">{_e(str(row.get("period", ""))[:4])}</text>')
+
+    gm_pts = []
     for i, row in enumerate(rows):
         cx = l + slot * (i + 0.5)
         yy = ym(row.get("gross_margin"))
         if yy is None:
             continue
-        pts.append(f"{cx:.1f},{yy:.1f}")
-        dots.append(f'<circle cx="{cx:.1f}" cy="{yy:.1f}" r="3" fill="#a78bfa"/>')
-    if len(pts) >= 2:
-        parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#a78bfa" stroke-width="2" '
-                     'stroke-dasharray="5 3"/>')
-    parts += dots
-    parts.append(f'<text x="{w-r+4}" y="{top-4}" fill="#a78bfa" font-size="9">毛利率</text>')
+        gm_pts.append((i, cx, yy, _num(row.get("gross_margin"))))
+    if gm_pts:
+        pts = " ".join(f"{cx:.1f},{yy:.1f}" for _, cx, yy, _ in gm_pts)
+        area = ('M' + f'{gm_pts[0][1]:.1f},{base_y:.1f} L' +
+                ' L'.join(f'{cx:.1f},{yy:.1f}' for _, cx, yy, _ in gm_pts) +
+                f' L{gm_pts[-1][1]:.1f},{base_y:.1f} Z')
+        parts.append(f'<path d="{area}" fill="#a78bfa" fill-opacity="0.09" stroke="none"/>')
+        if len(gm_pts) >= 2:
+            parts.append(f'<polyline points="{pts}" fill="none" stroke="#a78bfa" stroke-width="2" '
+                         'stroke-dasharray="5 3" stroke-linejoin="round"/>')
+    for k, (i, cx, yy, gm) in enumerate(gm_pts):
+        tip = (f'{_e(str(rows[i].get("period", "")))} · 毛利率 {_pct(gm, 1)} · '
+               '口径：毛利/营业收入（右轴）')
+        parts.append(f'<circle cx="{cx:.1f}" cy="{yy:.1f}" r="3" fill="#a78bfa" '
+                     f'stroke="#7c3aed" stroke-width="0.7"><title>{tip}</title></circle>')
+        anchor = "start" if k == 0 else "end" if k == len(gm_pts)-1 else "middle"
+        ty = yy - 8
+        if ty < top + 7:
+            ty = yy + 13
+        parts.append(f'<text x="{cx:.1f}" y="{ty:.1f}" fill="#a78bfa" font-size="8" '
+                     f'text-anchor="{anchor}">{_pct(gm, 1)}</text>')
+    parts.append(f'<text x="{w-r+4}" y="{top-6}" fill="#a78bfa" font-size="9">毛利率</text>')
     parts.append(f'<text x="{l}" y="{h-6}" fill="#94a3b8" font-size="9">'
-                 f'柱=营业收入(蓝)/净利润(橙)，单位 CNY 亿元 · 虚线=毛利率(右轴 {gm_range})</text>')
+                 f'柱=营业收入(蓝)/净利润(橙)，单位 CNY 亿元 · 虚线+面积=毛利率(右轴 {gm_range})</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -2387,16 +2469,47 @@ def _svg_pe_compare(matrix: list[dict[str, Any]]) -> str:
     rows = [r for r in matrix if _num(r.get("pe")) is not None and r["pe"] > 0]
     if not rows:
         return '<p class="cap">PE 数据缺失，未绘图。</p>'
-    w, row_h, top = 680, 30, 10
-    h = top + len(rows) * row_h + 10
+    w, row_h, top, axis_h = 680, 30, 18, 22
+    h = top + len(rows) * row_h + axis_h
     max_pe = max(r["pe"] for r in rows) or 1
+    bar_x, bar_w_max = 190, 380
+    ref_pe = _num(rows[0].get("vendor_pe")) or _num(rows[0].get("pe"))
+    has_vendor = rows[0].get("vendor_pe") is not None
+    ref_label = "现价PE(Yahoo TTM)" if has_vendor else "现价TTM PE"
     parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="多口径PE对比图">']
+    for g in range(5):
+        gx = bar_x + g * bar_w_max / 4
+        gv = max_pe * g / 4
+        dash = "" if g in (0, 4) else ' stroke-dasharray="2 4"'
+        parts.append(f'<line x1="{gx:.1f}" y1="{top-4}" x2="{gx:.1f}" y2="{h-axis_h+4}" '
+                     f'stroke="rgba(148,163,184,.28)" stroke-width="1"{dash}/>'
+                     f'<text x="{gx:.1f}" y="{h-6}" fill="#94a3b8" font-size="8" '
+                     f'text-anchor="middle">{gv:.0f}×</text>')
+    if ref_pe is not None:
+        rx = bar_x + min(ref_pe, max_pe) / max_pe * bar_w_max
+        anchor = "end" if rx > bar_x + bar_w_max * 0.82 else "start"
+        lx = rx - 4 if anchor == "end" else rx + 4
+        parts.append(f'<line x1="{rx:.1f}" y1="{top-6}" x2="{rx:.1f}" y2="{h-axis_h+4}" '
+                     'stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.85"/>'
+                     f'<text x="{lx:.1f}" y="{top-7}" fill="#e5e7eb" font-size="8" '
+                     f'text-anchor="{anchor}">{_e(ref_label)} {ref_pe:.1f}×</text>')
     for i, r in enumerate(rows):
         y = top + i * row_h
-        bw = r["pe"] / max_pe * 380
-        parts.append(f'<text x="8" y="{y+17}" fill="#94a3b8" font-size="10">{_e(r["label"][:18])}</text>')
-        parts.append(f'<rect x="190" y="{y+6}" width="{bw:.1f}" height="15" rx="3" fill="#a78bfa" opacity="0.8"/>')
-        parts.append(f'<text x="{190+bw+8:.1f}" y="{y+18}" fill="#e5e7eb" font-size="10">{r["pe"]:.2f}x</text>')
+        bw = _num(r["pe"]) / max_pe * bar_w_max
+        tip = (f'{_e(str(r.get("label", "")))} · PE {_num(r["pe"]):.2f}× · '
+               f'{_e(str(r.get("note", "现价 / 预测 EPS 口径")))}')
+        if i % 2 == 0:
+            parts.append(f'<rect x="4" y="{y}" width="{w-8}" height="{row_h}" rx="3" '
+                         'fill="rgba(148,163,184,.05)"/>')
+        parts.append(f'<text x="8" y="{y+19}" fill="#94a3b8" font-size="10">'
+                     f'{_e(str(r.get("label", ""))[:18])}</text>')
+        parts.append(f'<rect x="{bar_x}" y="{y+7}" width="{bar_w_max}" height="15" rx="4" '
+                     'fill="rgba(148,163,184,.10)"/>')
+        parts.append(f'<rect x="{bar_x}" y="{y+7}" width="{bw:.1f}" height="15" rx="4" '
+                     f'fill="#a78bfa" opacity="0.88" stroke="#7c3aed" stroke-width="0.5">'
+                     f'<title>{tip}</title></rect>')
+        parts.append(f'<text x="{bar_x+bw+8:.1f}" y="{y+18}" fill="#e5e7eb" font-size="10">'
+                     f'{_num(r["pe"]):.2f}×</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -2406,10 +2519,12 @@ def _svg_revision_radar(rev: dict[str, Any]) -> str:
     snaps = [s for s in (rev.get("snapshots") or []) if _num(s.get("eps_avg")) is not None]
     if len(snaps) < 2:
         return '<p class="cap">研报日期切片不足，未绘制修正雷达图。</p>'
-    w, h, l, r, top, bottom = 680, 250, 52, 58, 26, 46
+    w, h, l, r, top, bottom = 680, 262, 54, 60, 28, 48
     plot_w, plot_h = w - l - r, h - top - bottom
     eps_vals = [_num(s["eps_avg"]) for s in snaps]
-    px_vals = [_num(s.get("price")) for s in snaps if _num(s.get("price")) is not None]
+    # 目标价与股价共用右轴，两者都要纳入范围，否则目标价会越出绘图区。
+    px_vals = [_num(s.get(k)) for s in snaps for k in ("price", "target_avg")
+               if _num(s.get(k)) is not None]
     eps_lo, eps_hi = min(eps_vals), max(eps_vals)
     eps_pad = (eps_hi - eps_lo) * 0.18 or max(abs(eps_hi) * 0.05, 0.1)
     eps_lo, eps_hi = eps_lo - eps_pad, eps_hi + eps_pad
@@ -2429,44 +2544,88 @@ def _svg_revision_radar(rev: dict[str, Any]) -> str:
 
     parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" '
              f'aria-label="券商一致预期与股价演化雷达图">']
+    first_e, last_e = eps_vals[0], eps_vals[-1]
+    arrow_color = "#ef4444" if last_e > first_e else "#22c55e" if last_e < first_e else "#94a3b8"
+    parts.append('<defs><marker id="revArrow" viewBox="0 0 8 8" refX="6.5" refY="4" '
+                 'markerWidth="6" markerHeight="6" orient="auto">'
+                 f'<path d="M0,0 L8,4 L0,8 z" fill="{arrow_color}"/></marker></defs>')
     for g in range(4):
         gy = top + g * plot_h / 3
         ev = eps_hi - g * (eps_hi - eps_lo) / 3
         pv = px_hi - g * (px_hi - px_lo) / 3
         parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
-                     f'stroke="rgba(148,163,184,.28)" stroke-width="1"/>'
-                     f'<text x="{l-6}" y="{gy+4:.1f}" fill="#94a3b8" font-size="9" '
+                     'stroke="rgba(148,163,184,.30)" stroke-width="1"/>'
+                     f'<text x="{l-6}" y="{gy+3.5:.1f}" fill="#a78bfa" font-size="9" '
                      f'text-anchor="end">{ev:.2f}</text>'
-                     f'<text x="{w-r+6}" y="{gy+4:.1f}" fill="#94a3b8" font-size="9">{pv:.0f}</text>')
-
-    eps_pts = " ".join(f"{x(i):.1f},{ye(_num(s['eps_avg'])):.1f}" for i, s in enumerate(snaps))
-    parts.append(f'<polyline points="{eps_pts}" fill="none" stroke="#a78bfa" stroke-width="2.5"/>')
-    for i, s in enumerate(snaps):
-        parts.append(f'<circle cx="{x(i):.1f}" cy="{ye(_num(s["eps_avg"])):.1f}" r="3.5" fill="#a78bfa"/>')
-        parts.append(f'<text x="{x(i):.1f}" y="{ye(_num(s["eps_avg"]))-9:.1f}" fill="#a78bfa" '
-                     f'font-size="9" text-anchor="middle">{_num(s["eps_avg"]):.2f}</text>')
-        parts.append(f'<text x="{x(i):.1f}" y="{h-24}" fill="#94a3b8" font-size="9" '
-                     f'text-anchor="middle">{_e(str(s["date"])[5:])}</text>')
-        parts.append(f'<text x="{x(i):.1f}" y="{h-10}" fill="#94a3b8" font-size="8" '
-                     f'text-anchor="middle">n={s["n"]}</text>')
-
+                     f'<text x="{w-r+6}" y="{gy+3.5:.1f}" fill="#94a3b8" font-size="9">{pv:.0f}</text>')
+    for g in range(3):
+        gy = top + (g + 0.5) * plot_h / 3
+        parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
+                     'stroke="rgba(148,163,184,.14)" stroke-width="1" stroke-dasharray="2 4"/>')
+    eps_xy = [(x(i), ye(_num(s["eps_avg"]))) for i, s in enumerate(snaps)]
+    eps_pts = " ".join(f"{xx:.1f},{yy:.1f}" for xx, yy in eps_xy)
+    area = ('M' + f'{eps_xy[0][0]:.1f},{top+plot_h:.1f} L' +
+            ' L'.join(f'{xx:.1f},{yy:.1f}' for xx, yy in eps_xy) +
+            f' L{eps_xy[-1][0]:.1f},{top+plot_h:.1f} Z')
+    parts.append(f'<path d="{area}" fill="#a78bfa" fill-opacity="0.10" stroke="none"/>')
     price_pairs = [(i, _num(s.get("price"))) for i, s in enumerate(snaps)
                    if _num(s.get("price")) is not None]
+    if price_pairs:
+        pxy = [(x(i), yp(v)) for i, v in price_pairs]
+        parea = ('M' + f'{pxy[0][0]:.1f},{top+plot_h:.1f} L' +
+                 ' L'.join(f'{xx:.1f},{yy:.1f}' for xx, yy in pxy) +
+                 f' L{pxy[-1][0]:.1f},{top+plot_h:.1f} Z')
+        parts.append(f'<path d="{parea}" fill="#38bdf8" fill-opacity="0.07" stroke="none"/>')
+    if len(eps_xy) >= 2:
+        x0, y0 = eps_xy[0]
+        x1, y1 = eps_xy[-1]
+        parts.append(f'<line x1="{x0:.1f}" y1="{y0:.1f}" x2="{x1:.1f}" y2="{y1:.1f}" '
+                     f'stroke="{arrow_color}" stroke-width="1.4" stroke-dasharray="5 4" '
+                     'opacity="0.7" marker-end="url(#revArrow)"/>')
+    parts.append(f'<polyline points="{eps_pts}" fill="none" stroke="#a78bfa" stroke-width="2.5" '
+                 'stroke-linejoin="round"/>')
     if len(price_pairs) >= 2:
         pts = " ".join(f"{x(i):.1f},{yp(v):.1f}" for i, v in price_pairs)
-        parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2"/>')
-        for i, v in price_pairs:
-            parts.append(f'<circle cx="{x(i):.1f}" cy="{yp(v):.1f}" r="3" fill="#38bdf8"/>')
+        parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2" '
+                     'stroke-linejoin="round"/>')
+    for i, s in enumerate(snaps):
+        ev = _num(s["eps_avg"]) or 0.0
+        pv = _num(s.get("price"))
+        tv = _num(s.get("target_avg"))
+        tip = (f'{_e(str(s.get("date", "")))} · 一致预期EPS {ev:.2f} 元 · '
+               f'样本 n={_e(str(s.get("n", "—")))}' +
+               (f' · 研报日收盘 {pv:.2f} 元' if pv is not None else '') +
+               (f' · 目标均价 {tv:.2f} 元' if tv is not None else ''))
+        parts.append(f'<circle cx="{x(i):.1f}" cy="{ye(ev):.1f}" r="3.5" fill="#a78bfa" '
+                     f'stroke="#7c3aed" stroke-width="0.7"><title>{tip}</title></circle>')
+        anchor = "start" if i == 0 else "end" if i == len(snaps)-1 else "middle"
+        ty = ye(ev) - 9
+        if ty < top + 7:
+            ty = ye(ev) + 14
+        parts.append(f'<text x="{x(i):.1f}" y="{ty:.1f}" fill="#a78bfa" font-size="8.5" '
+                     f'text-anchor="{anchor}">{ev:.2f}元</text>')
+        parts.append(f'<text x="{x(i):.1f}" y="{h-24}" fill="#94a3b8" font-size="9" '
+                     f'text-anchor="middle">{_e(str(s.get("date", ""))[5:])}</text>')
+        parts.append(f'<text x="{x(i):.1f}" y="{h-10}" fill="#94a3b8" font-size="8" '
+                     f'text-anchor="middle">n={_e(str(s.get("n", "—")))}</text>')
+    for i, v in price_pairs:
+        tip = (f'{_e(str(snaps[i].get("date", "")))} · 研报日收盘 {v:.2f} 元（右轴）')
+        parts.append(f'<circle cx="{x(i):.1f}" cy="{yp(v):.1f}" r="3" fill="#38bdf8" '
+                     f'stroke="#0284c7" stroke-width="0.6"><title>{tip}</title></circle>')
     target_pairs = [(i, _num(s.get("target_avg"))) for i, s in enumerate(snaps)
                     if _num(s.get("target_avg")) is not None]
     if len(target_pairs) >= 2:
         pts = " ".join(f"{x(i):.1f},{yp(v):.1f}" for i, v in target_pairs)
         parts.append(f'<polyline points="{pts}" fill="none" stroke="#f59e0b" stroke-width="1.6" '
                      'stroke-dasharray="4 3"/>')
-
-    parts.append(f'<text x="{l}" y="{top-8}" fill="#a78bfa" font-size="9">左轴 EPS({rev.get("primary_fy", "")}E)</text>')
-    parts.append(f'<text x="{w-r}" y="{top-8}" fill="#38bdf8" font-size="9" text-anchor="end">'
-                 '右轴 股价 / 目标均价</text>')
+        for i, v in target_pairs:
+            tip = (f'{_e(str(snaps[i].get("date", "")))} · 券商目标均价 {v:.2f} 元（右轴）')
+            parts.append(f'<circle cx="{x(i):.1f}" cy="{yp(v):.1f}" r="2.6" fill="#f59e0b" '
+                         f'stroke="#b45309" stroke-width="0.6"><title>{tip}</title></circle>')
+    parts.append(f'<text x="{l}" y="{top-8}" fill="#a78bfa" font-size="9">'
+                 f'左轴 EPS(元, {_e(str(rev.get("primary_fy", "")))}E)</text>')
+    parts.append(f'<text x="{w-r}" y="{top-8}" fill="#e5e7eb" font-size="9" text-anchor="end">'
+                 '右轴 股价/目标均价(元)</text>')
     parts.append(f'<text x="{l}" y="{h-2}" fill="#94a3b8" font-size="8">'
                  '紫=一致预期EPS · 蓝=研报日收盘 · 橙虚线=券商目标均价；横轴按研报日等距排列</text>')
     parts.append("</svg>")
