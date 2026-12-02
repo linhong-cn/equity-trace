@@ -327,12 +327,12 @@ label{display:block;font-size:12px;color:var(--muted);margin:0 0 5px;}
 input,select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:#fff;color:var(--ink);}
 input:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(37,99,235,.12);}
 .chips{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;}
-.chip{border:1px solid var(--line);background:#f8fafc;color:#374151;border-radius:999px;padding:4px 12px;font-size:12px;cursor:pointer;}
+.chip{border:1px solid var(--line);background:#f8fafc;color:#374151;border-radius:999px;padding:4px 12px;font-size:12px;cursor:pointer;transition:border-color .16s ease,color .16s ease,background .16s ease;}
 .chip:hover{border-color:var(--blue);color:var(--blue);}
 .market-line{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;}
 .market-label{font-size:12px;color:var(--muted);}
 .segment{display:inline-flex;border:1px solid var(--line);border-radius:999px;padding:3px;background:#f8fafc;gap:2px;}
-.segment button{border:0;background:transparent;color:var(--muted);padding:5px 14px;border-radius:999px;font-size:12px;cursor:pointer;line-height:1;}
+.segment button{border:0;background:transparent;color:var(--muted);padding:5px 14px;border-radius:999px;font-size:12px;cursor:pointer;line-height:1;display:inline-flex;align-items:center;gap:6px;transition:color .16s ease,background .16s ease;}
 .segment button.on{background:var(--blue);color:#fff;font-weight:600;}
 .segment button:hover:not(.on){color:var(--blue);}
 .market-hint{font-size:11px;color:var(--muted);}
@@ -342,9 +342,10 @@ input:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 
 .llm-box{display:none;grid-template-columns:1fr 1fr 1.3fr;gap:12px;margin-top:12px;}
 .llm-box.on{display:grid;}
 .llm-box.key-on{grid-template-columns:1fr 1fr 1.15fr 1.35fr;}
-button.primary{background:var(--blue);color:#fff;border:0;border-radius:8px;padding:11px 26px;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;}
+button.primary{background:var(--blue);color:#fff;border:0;border-radius:8px;padding:11px 26px;font-size:14px;font-weight:600;cursor:pointer;margin-top:16px;display:inline-flex;align-items:center;justify-content:center;gap:9px;transition:filter .16s ease,box-shadow .16s ease;}
+button.primary:hover:not(:disabled){filter:brightness(1.07);box-shadow:0 4px 12px rgba(37,99,235,.22);}
 button.primary:disabled{background:#93c5fd;cursor:not-allowed;}
-button.ghost{background:#fff;color:#374151;border:1px solid var(--line);border-radius:8px;padding:7px 14px;font-size:12px;cursor:pointer;}
+button.ghost{background:#fff;color:#374151;border:1px solid var(--line);border-radius:8px;padding:7px 14px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:border-color .16s ease,color .16s ease,background .16s ease;}
 button.ghost:hover{border-color:var(--blue);color:var(--blue);}
 .status{margin-top:10px;font-size:12px;color:var(--muted);min-height:18px;white-space:pre-line;}
 .status.err{color:var(--red);}
@@ -355,9 +356,11 @@ button.ghost:hover{border-color:var(--blue);color:var(--blue);}
 .progress-stage{margin-top:7px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:10px;}
 .progress-stage b{color:var(--blue);font-weight:700;}
 .steps{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;}
-.steps i{font-style:normal;font-size:10px;padding:2px 7px;border-radius:999px;background:#eef2f7;color:#94a3b8;}
+.steps i{font-style:normal;font-size:10px;padding:2px 7px;border-radius:999px;background:#eef2f7;color:#94a3b8;display:inline-flex;align-items:center;}
 .steps i.done{background:#dcfce7;color:#15803d;}
 .steps i.now{background:#dbeafe;color:#1d4ed8;font-weight:700;}
+.steps i.now::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:6px;animation:dotPulse 1.1s ease-in-out infinite;}
+@keyframes dotPulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:.35;transform:scale(.65);}}
 .meta{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:14px 0 10px;font-size:12px;color:var(--muted);}
 .meta b{color:#111827;}
 iframe{width:100%;height:900px;border:1px solid var(--line);border-radius:10px;background:#0b1120;}
@@ -367,8 +370,12 @@ iframe{width:100%;height:900px;border:1px solid var(--line);border-radius:10px;b
 .tips{margin-top:8px;display:grid;gap:2px;}
 .tips div{font-size:11px;color:var(--muted);line-height:1.55;}
 .head-right{display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+/* 统一内联图标：stroke 风格 + currentColor 自动适配浅/深主题 */
+.ic{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round;flex:none;}
+button.primary .ic{width:17px;height:17px;}
+button:disabled .ic{opacity:.55;}
 .theme-btn{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border:1px solid var(--line);
-  border-radius:999px;background:var(--panel);color:var(--ink);font-size:12px;line-height:1;cursor:pointer;}
+  border-radius:999px;background:var(--panel);color:var(--ink);font-size:12px;line-height:1;cursor:pointer;transition:border-color .16s ease,color .16s ease,background .16s ease;}
 .theme-btn:hover{border-color:var(--blue);color:var(--blue);}
 .theme-btn .ico{width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;}
 .theme-btn svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;}
@@ -403,9 +410,9 @@ body.dark .meta b{color:#e5e7eb;}
   <div class="market-line">
     <span class="market-label">市场</span>
     <div class="segment" id="market" role="group" aria-label="市场选择">
-      <button type="button" data-market="auto" class="on">自动识别</button>
-      <button type="button" data-market="hk">港股</button>
-      <button type="button" data-market="cn">A股</button>
+      <button type="button" data-market="auto" class="on"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><ellipse cx="12" cy="12" rx="4" ry="9"/></svg>自动识别</button>
+      <button type="button" data-market="hk"><svg class="ic" viewBox="0 0 24 24"><path d="M3 21h18M6 21V4h8v17M14 10h4v11M9 8h2M9 12h2M9 16h2"/></svg>港股</button>
+      <button type="button" data-market="cn"><svg class="ic" viewBox="0 0 24 24"><path d="M4 20V4M4 20h16M8 17v-5M12 17V7M16 17v-8"/></svg>A股</button>
     </div>
     <span class="market-hint" id="marketHint">按代码/别名自动判断；两地上市默认 A 股</span>
   </div>

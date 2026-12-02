@@ -1734,6 +1734,8 @@ def _apply_as_of(ak: dict[str, Any], yf: dict[str, Any], brokers: dict[str, Any]
             (str(r.get("date") or "") for r in forecasts if r.get("date")), default="")
         brokers["summary"]["count"] = len(forecasts)
     audit.add("as_of 时点裁剪", f"仅使用 {as_of} 及以前的财报/日线/研报；实时 info 与一致预期已移除", "info")
+    audit.add("as_of 披露日不可得", "财报按报告期期末裁剪，未使用真实公告披露日；"
+              "期末晚于公告日的财报可能被提前纳入，历史估值结论不可作为 PIT 证据", "high")
 
 
 def _estimate_labels(ttm_block: dict[str, Any]) -> dict[str, str]:
@@ -1833,41 +1835,61 @@ def build_evidence(rep: dict[str, Any], audit: AuditContext) -> dict[str, Any]:
     close_fid = add_fact("close", close, "交易币种", latest_date, "行情适配器", "Close") if close is not None else None
 
     funds = rep.get("fundamentals", {})
+    # 每个派生量只绑定真实输入，不再把所有 fact 塞进每条 calculation。
+    def fid(*keys: str) -> list[str]:
+        return [ttm_fact_ids[k] for k in keys if k in ttm_fact_ids]
+
     ratios = [
-        ("gross_margin", funds.get("income", {}).get("gross_margin")),
-        ("net_margin", funds.get("income", {}).get("net_margin")),
-        ("fcf", funds.get("cashflow", {}).get("fcf")),
-        ("cash_conversion", funds.get("cashflow", {}).get("cash_conversion")),
-        ("roe", funds.get("efficiency", {}).get("roe")),
-        ("current_ratio", funds.get("balance", {}).get("current_ratio")),
-        ("pe_ttm", rep.get("valuation", {}).get("trailing_pe")),
+        ("gross_margin", funds.get("income", {}).get("gross_margin"),
+         fid("gross_profit", "revenue"), "gross_profit / revenue", "ratio"),
+        ("net_margin", funds.get("income", {}).get("net_margin"),
+         fid("net_income", "revenue"), "net_income / revenue", "ratio"),
+        ("fcf", funds.get("cashflow", {}).get("fcf"),
+         fid("ocf", "capex"), "ocf + capex（现金流出为负）", "百万"),
+        ("cash_conversion", funds.get("cashflow", {}).get("cash_conversion"),
+         fid("ocf", "net_income"), "ocf / net_income", "ratio"),
+        ("roe", funds.get("efficiency", {}).get("roe"),
+         fid("net_income", "equity"), "net_income / avg(equity)", "ratio"),
+        ("current_ratio", funds.get("balance", {}).get("current_ratio"), [],
+         "current_assets / current_liabilities", "ratio"),
+        ("pe_ttm", rep.get("valuation", {}).get("trailing_pe"),
+         fid("net_income") + ([close_fid] if close_fid else []),
+         "close / (net_income_ttm / shares)", "ratio"),
     ]
-    for metric, value in ratios:
+    for metric, value, inputs, formula, unit in ratios:
         if _num(value) is None:
             continue
         cid = f"C-{hashlib.sha1(f'{code}|{metric}|{run_id}'.encode()).hexdigest()[:12]}"
         calc.append({
-            "calculation_id": cid, "metric": metric, "function": "research_full.compute_ttm/analyze_*",
-            "function_version": "2.0.0", "inputs": list(ttm_fact_ids.values()) + ([close_fid] if close_fid else []),
-            "value": value, "unit": "ratio" if "margin" in metric or "roe" in metric or "conversion" in metric else "百万",
+            "calculation_id": cid, "metric": metric, "function": "research_full.analyze_fundamentals/analyze_valuation",
+            "function_version": "2.1.0", "inputs": inputs, "formula": formula,
+            "value": value, "unit": unit,
         })
 
     narratives = rep.get("narratives", {}) or {}
     claims: list[dict[str, Any]] = []
+    used_llm = bool(narratives.get("llm_used"))
     for key in ("thesis", "risk", "triggers"):
         text = str(narratives.get(key) or "").strip()
         if not text:
             continue
-        ok, reason = validate_claim_text(text)
-        claims.append({
+        claim = {
             "claim_id": f"CL-{key}", "text": text, "type": "interpretation",
             "evidence_fact_ids": list(ttm_fact_ids.values()),
             "calculation_ids": [c["calculation_id"] for c in calc],
-            "verification_status": "verified" if ok else "unverified",
-            "reason": reason,
-        })
-        if not ok:
-            audit.add("LLM 声明未验证", f"{key}: {reason}", "info")
+        }
+        if used_llm:
+            # 只有 LLM 输出才禁数字/建议词；模板文字由已锁定事实确定性生成。
+            ok, reason = validate_claim_text(text)
+            claim["verification_status"] = "verified" if ok else "unverified"
+            claim["reason"] = reason
+            if not ok:
+                audit.add("LLM 声明未验证", f"{key}: {reason}", "medium")
+        else:
+            claim["verification_status"] = "verified"
+            claim["reason"] = "确定性模板生成，数值来自已锁定事实，不适用 LLM 禁数字校验"
+            claim["source"] = "template"
+        claims.append(claim)
 
     evidence = {
         "run_id": run_id, "raw_snapshot_hash": raw_hash,
@@ -2001,6 +2023,9 @@ def build_full_report(
     risk = analyze_market_risk(base["technicals"], info, funds, mcap,
                                [c for c in close_series if c is not None], audit)
     revision = analyze_revision_radar(brokers, raw_bars, audit)
+    if mkt == "cn" and not any(_num(f.get("dps")) is not None
+                               for f in (brokers.get("forecasts") or [])):
+        audit.add("A 股券商 DPS 未披露", "东方财富研报接口不含每股派息预测；04c DPS 观察卡显示缺失", "info")
 
     # 真实行情来源只信采集适配器回传的元数据，不再从审计标题猜测。
     bar_source = base.get("bar_source") or {}
@@ -2051,9 +2076,11 @@ def build_full_report(
         "data_quality": quality, "estimate_labels": labels,
     }
     tick(6)
+    # LLM prompt 依赖审计中的缺失维度清单，必须在 generate_narratives 之前注入。
+    rep["audit_log"] = audit.dump()
     rep["narratives"] = generate_narratives(rep, audit, llm_cfg)
     rep["evidence"] = build_evidence(rep, audit)
-    rep["audit_log"] = audit.dump()
+    rep["audit_log"] = audit.dump()  # 纳入叙述/证据阶段新增的审计
 
     if not demo and not inject and use_cache and not bundle and not as_of_text:
         _cache_save(cache_file, {
@@ -2512,6 +2539,17 @@ margin-bottom:7px;background:var(--panel2);}
 .audit .det{font-size:11px;color:var(--muted);}
 .sev-high .ttl{color:var(--red);}.sev-medium .ttl{color:var(--gold);}.sev-info .ttl{color:var(--blue);}
 .chart{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;}
+details.evidence{border:1px solid var(--line);border-radius:8px;background:var(--panel2);margin-top:10px;}
+details.evidence > summary{cursor:pointer;padding:10px 12px;font-size:12px;color:var(--blue);list-style:none;}
+details.evidence > summary::-webkit-details-marker{display:none;}
+details.evidence > summary::before{content:"▸ ";font-size:11px;}
+details.evidence[open] > summary::before{content:"▾ ";}
+.evidence-body{padding:0 12px 12px;}
+.evidence-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px;}
+.evidence-cell{border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:11px;}
+.evidence-cell .ev-k{color:var(--muted);}
+.evidence-cell .ev-v{font-family:ui-monospace,monospace;font-size:10px;word-break:break-all;}
+.evidence table{font-size:11px;}
 td.hl{background:#0c2f3f;font-weight:700;color:var(--blue);}
 footer{text-align:center;color:var(--muted);font-size:11px;margin-top:30px;padding-top:16px;
 border-top:1px solid var(--line);}
@@ -2524,6 +2562,7 @@ border-top:1px solid var(--line);}
  .hero h1,.hero .price,.big,.card h4{color:#111;}
  .hero .price{color:#1d4ed8;}
  .card,.chart,.audit,.strip .cell{background:#fff;border-color:#d1d5db;break-inside:avoid;}
+ details.evidence{display:none;}
  .card p,td,th,.audit .ttl{color:#1f2937;}
  .kv .k,.cap,.note,.audit .det,.audit .code,footer,.strip .k{color:#4b5563;}
  th{background:#f3f4f6;color:#374151;}
@@ -2672,9 +2711,10 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                '存量项取最新披露期末。缺失维度一律标注、不做主观估算。所有区间为研究性推演，'
                '不构成任何买卖或仓位建议。</div>')
     if meta.get("as_of"):
-        out.append('<div class="warnbar">ⓘ 历史时点模式：as_of = '
-                   f'{esc(str(meta["as_of"]))}；只使用该日及以前的财报/日线/研报，'
-                   '实时 info 与一致预期已移除，不可作为当前估值结论。</div>')
+        out.append('<div class="warnbar" style="border-color:var(--red)">ⓘ 历史时点模式：as_of = '
+                   f'{esc(str(meta["as_of"]))}；财报按报告期期末裁剪，'
+                   '未使用真实公告披露日，可能提前纳入期末晚于该日但实际更晚披露的财报。'
+                   '实时 info 与一致预期已移除；估值结论仅供回溯观察，不构成 PIT 证据。</div>')
     if quality.get("status") not in (None, "complete"):
         q_label = {"insufficient_data": "数据不足", "incomplete": "部分缺失"}.get(
             str(quality.get("status")), "数据不完整")
@@ -2788,6 +2828,56 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         kv("快照哈希", esc(str(evidence.get("raw_snapshot_hash", "—"))[:28])),
         kv("Run ID", esc(str(evidence.get("run_id", "—")))),
     ]) + '<p class="note">缓存 TTL 6 小时并已版本化；如需最新数据请使用 --no-cache 或在 Web 端点击「强制刷新」。</p></div>')
+
+    # 证据抽屉：默认折叠、打印隐藏；只嵌 evidence JSON，不内联原始行情/研报。
+    facts_ev = evidence.get("facts", []) or []
+    calcs_ev = evidence.get("calculations", []) or []
+    claims_ev = evidence.get("claims", []) or []
+    if facts_ev or calcs_ev or claims_ev:
+        drawer = ['<details class="evidence"><summary>展开证据链抽屉 · '
+                  f'{len(facts_ev)} 事实 / {len(calcs_ev)} 计算 / {len(claims_ev)} 声明</summary>'
+                  '<div class="evidence-body">']
+        drawer.append('<p class="note">点击展开可核对每个数字的来源字段、期间与派生公式。'
+                      '本抽屉离线可用，不含原始行情/研报全文；打印时自动隐藏。</p>')
+        # Facts
+        drawer.append('<h4 style="margin:10px 0 6px">事实 Fact（原始口径）</h4>'
+                      '<table><thead><tr><th>fact_id</th><th>指标</th><th>值</th>'
+                      '<th>单位</th><th>期间</th><th>来源字段</th></tr></thead><tbody>')
+        for f in facts_ev[:40]:
+            drawer.append(
+                f'<tr><td class="ev-v">{esc(str(f.get("fact_id", "")))}</td>'
+                f'<td>{esc(str(f.get("metric", "")))}</td>'
+                f'<td class="num">{_f(f.get("value"))}</td>'
+                f'<td>{esc(str(f.get("unit", "")))}</td>'
+                f'<td>{esc(str(f.get("period", "")))}</td>'
+                f'<td class="ev-v">{esc(str(f.get("source_field", "")))}</td></tr>')
+        drawer.append('</tbody></table>')
+        # Calculations
+        drawer.append('<h4 style="margin:14px 0 6px">派生计算 Calculation（公式与输入）</h4>'
+                      '<table><thead><tr><th>calculation_id</th><th>指标</th><th>值</th>'
+                      '<th>公式</th><th>输入 fact_id</th></tr></thead><tbody>')
+        for c in calcs_ev:
+            inputs = c.get("inputs") or []
+            inputs_text = "、".join(str(i) for i in inputs) if inputs else "—"
+            drawer.append(
+                f'<tr><td class="ev-v">{esc(str(c.get("calculation_id", "")))}</td>'
+                f'<td>{esc(str(c.get("metric", "")))}</td>'
+                f'<td class="num">{_f(c.get("value"), 4)}</td>'
+                f'<td>{esc(str(c.get("formula") or c.get("function") or "—"))}</td>'
+                f'<td class="ev-v">{esc(inputs_text)}</td></tr>')
+        drawer.append('</tbody></table>')
+        # Claims
+        drawer.append('<h4 style="margin:14px 0 6px">文字声明 Claim（校验状态）</h4>'
+                      '<table><thead><tr><th>claim_id</th><th>状态</th><th>说明</th></tr></thead><tbody>')
+        for c in claims_ev:
+            status = str(c.get("verification_status") or "—")
+            pill_cls = "ok" if status == "verified" else "bad"
+            drawer.append(
+                f'<tr><td class="ev-v">{esc(str(c.get("claim_id", "")))}</td>'
+                f'<td><span class="pill {pill_cls}">{esc(status)}</span></td>'
+                f'<td>{esc(str(c.get("reason") or "—"))}</td></tr>')
+        drawer.append('</tbody></table></div></details>')
+        out.append("".join(drawer))
 
     basis = ttm.get("field_basis", {}) or {}
     if basis:
@@ -3048,11 +3138,17 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         method_note = "TTM 净利为负：PE 失真，优先看 EV/EBITDA、PB 与现金流；本表 PE 不作为目标价依据。"
     else:
         method_note = "盈利稳定且为正：以 TTM/预测 PE 为主，并用 EPS×PE 矩阵展示假设区间；需结合增长与现金流交叉验证。"
-    out.append(card("估值方法选择与关键假设", "".join([
-        kv("方法选择", method_note),
-        kv("关键假设", "预测 EPS 来自一致预期；汇率仅在财报币种与交易币种不同时折算；现价取最新有效收盘"),
-        kv("反向验证", "目标价只作卖方分歧记录，不单列为本报告结论；价格矩阵用于观察市场正在为何种预期定价"),
-    ])))
+    as_of_mode = bool(meta.get("as_of"))
+    if as_of_mode:
+        out.append('<div class="card danger"><p>历史时点模式下，估值结论已隐藏：'
+                   '一致预期与实时 info 已被裁剪，且财报按报告期期末而非真实披露日过滤，'
+                   '无法保证时点纯净。下方仅保留静态口径表格供回溯观察。</p></div>')
+    else:
+        out.append(card("估值方法选择与关键假设", "".join([
+            kv("方法选择", method_note),
+            kv("关键假设", "预测 EPS 来自一致预期；汇率仅在财报币种与交易币种不同时折算；现价取最新有效收盘"),
+            kv("反向验证", "目标价只作卖方分歧记录，不单列为本报告结论；价格矩阵用于观察市场正在为何种预期定价"),
+        ])))
     rows = "".join(
         f'<tr><td>{esc(r["label"])}</td><td class="num">{_f(r["eps_native"], 3)} {esc(r["native_ccy"])}</td>'
         f'<td class="num">{_f(r["eps_trading"], 3)}</td>'
@@ -3110,10 +3206,16 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         for fy_key, rows_g in sorted(fy_groups.items()):
             eps_vals = [r["eps"] for r in rows_g if r.get("eps") is not None]
             tgt_vals = [r["target"] for r in rows_g if r.get("target") is not None]
+            dps_vals = [_num(r.get("dps")) for r in rows_g]
+            dps_vals = [v for v in dps_vals if v is not None and v >= 0]
             parts.append(card(
                 f"FY{fy_key} 分歧（{len(rows_g)} 家）", "".join([
                     kv("EPS 区间", f'{_f(min(eps_vals), 3)} – {_f(max(eps_vals), 3)} 元' if eps_vals else "—"),
                     kv("EPS 均值", _f(sum(eps_vals) / len(eps_vals), 3) if eps_vals else "—"),
+                    kv("券商 DPS 预测分歧",
+                       (f'{_f(min(dps_vals), 3)} – {_f(max(dps_vals), 3)} 元 · '
+                        f'均值 {_f(sum(dps_vals) / len(dps_vals), 3)}（{len(dps_vals)} 家）')
+                       if dps_vals else "—（A 股接口未披露 DPS）"),
                     kv("目标价区间", f'{_f(min(tgt_vals))} – {_f(max(tgt_vals))} {ccy}'
                        if tgt_vals else ("研报未给目标价；见 EPS 均值" if is_cn else "该财年未给目标价")),
                     kv("评级分布", _e(" / ".join(f"{k}×{v}" for k, v in
@@ -3126,13 +3228,14 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
             f'<tr><td>{esc(str(f.get("broker", "")))}</td><td>{esc(str(f.get("fy", "")))}</td>'
             f'<td class="num">{_f(f.get("net_profit"), 0)}</td>'
             f'<td class="num">{_f(f.get("eps"), 3)}</td>'
+            f'<td class="num">{_f(f.get("dps"), 3)}</td>'
             f'<td class="num">{_f(f.get("target"))}</td>'
             f'<td>{esc(str(f.get("rating", "")))}</td>'
             f'<td>{esc(str(f.get("date", "")))}</td></tr>'
             for f in brokers[:14])
         out.append(card("券商预测明细（按更新日期倒序）",
                         '<table><thead><tr><th>券商</th><th>财年</th><th>纯利(百万)</th>'
-                        '<th>EPS(元)</th><th>目标价</th><th>评级</th><th>更新日期</th></tr></thead><tbody>'
+                        '<th>EPS(元)</th><th>DPS(元)</th><th>目标价</th><th>评级</th><th>更新日期</th></tr></thead><tbody>'
                         + brows + '</tbody></table>'
                         + (f'<p class="cap">仅显示前 14 条，共 {len(brokers)} 条。</p>' if len(brokers) > 14 else "")))
     else:
@@ -3546,6 +3649,41 @@ def self_test() -> None:
     assert analyze_revision_radar({"forecasts": []}, [], AuditContext())["available"] is False
     checks.append(f"预期修正雷达: {rev['window_days']} 天窗口，EPS {rev['eps_change']:+.1%} / "
                   f"股价 {rev['price_change']:+.1%} → {rev['signal']}，四象限判定正确")
+
+    # C 全套：证据链信任修复 —— claim 语义、inputs 精确、审计注入时机。
+    ev2 = rep.get("evidence", {})
+    claims2 = ev2.get("claims", [])
+    assert claims2 and all(c["verification_status"] == "verified" for c in claims2), claims2
+    assert all(c.get("source") == "template" for c in claims2)
+    assert not any("LLM 声明未验证" in a.get("title", "") for a in rep["audit_log"])
+    calc2 = ev2.get("calculations", [])
+    gm_calc = next(c for c in calc2 if c["metric"] == "gross_margin")
+    assert gm_calc.get("formula") == "gross_profit / revenue"
+    assert len(gm_calc["inputs"]) == 2, f"gross_margin 仍绑全量 fact: {gm_calc['inputs']}"
+    assert all(len(c["inputs"]) <= 3 for c in calc2), "存在仍绑全量 fact 的 calculation"
+    # 审计必须在 LLM prompt 构造前可见（离线捕获，不发外部请求）
+    prompt_probe = dict(rep)
+    prompt_probe["audit_log"] = [{"title": "缺失：分部收入"}]
+    assert "缺失：分部收入" in build_llm_prompt(prompt_probe)
+    checks.append("证据链诚信: 模板 claim 全 verified、无假告警、inputs 精确到公式输入、审计及时注入")
+
+    # 证据抽屉与 DPS 观察卡
+    assert 'class="evidence"' in htm and "展开证据链抽屉" in htm
+    assert "@media print" in htm and " details.evidence{display:none;}" in htm
+    assert "券商 DPS 预测分歧" in htm and "<th>DPS(元)</th>" in htm
+    dps_vals = [_num(f.get("dps")) for f in rep["extras"]["broker_forecasts"]]
+    dps_vals = [v for v in dps_vals if v is not None]
+    assert dps_vals and any(abs(v - 1.72) < 0.2 for v in dps_vals), "09992 DPS 未采集"
+    checks.append(f"交互与股息: 证据抽屉默认折叠/打印隐藏，券商 DPS 观察卡可读（{len(dps_vals)} 条）")
+
+    # as_of 诚实降级：banner + 隐藏估值结论
+    if fixture:
+        asof_rep2 = build_full_report("09992", inject=fixture, as_of="2026-01-01")
+        asof_html = render_full_html(asof_rep2)
+        assert "未使用真实公告披露日" in asof_html
+        assert "估值结论已隐藏" in asof_html
+        assert any("披露日不可得" in a.get("title", "") for a in asof_rep2["audit_log"])
+        checks.append("as_of 降级: 披露日缺口显式告警、顶部 banner、估值结论隐藏")
 
     for c in checks:
         print(f"PASS  {c}")
