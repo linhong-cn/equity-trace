@@ -61,7 +61,7 @@ python3 research_full.py --ticker 09992 --llm --llm-backend deepseek
 python3 research_full.py --self-test
 ```
 
-25 项检查跑**真实快照** `fixtures/09992_snapshot.json`，而非 demo：覆盖 2025 不回退、TTM 毛利率与 Yahoo 吻合、存货周转区间、OCF/净利、目标价三档、双源差异、预期缺口、风险面板、SVG、主题与打印样式、LLM 回退、HTML 转义、错误路径；新增 A 股 capex 符号、核心审计合并、TTM 逐字段缺失、缓存版本化/损坏、双源不可比、券商去重、LLM 声明校验、as_of 时点裁剪与证据链断言；预期修正雷达额外验证真实研报日与股价对齐、下修与目标价下调识别、四象限四向判定及样本不足回退。离线可重复，不依赖网络。
+28 项检查跑**真实快照** `fixtures/09992_snapshot.json`，而非 demo：覆盖 2025 不回退、TTM 毛利率与 Yahoo 吻合、存货周转区间、OCF/净利、目标价三档、双源差异、预期缺口、风险面板、SVG、主题与打印样式、LLM 回退、HTML 转义、错误路径；新增 A 股 capex 符号、核心审计合并、TTM 逐字段缺失、缓存版本化/损坏、双源不可比、券商去重、LLM 声明校验、as_of 时点裁剪与证据链断言；预期修正雷达额外验证真实研报日与股价对齐、下修与目标价下调识别、四象限四向判定及样本不足回退；证据链诚信验证模板 claim 全 verified 且无假告警、calculation inputs 精确到公式输入、审计在 LLM prompt 前可见；抽屉与 DPS 卡验证折叠/打印隐藏、股息分歧可读；as_of 降级验证 banner、估值结论隐藏与 high 级审计。离线可重复，不依赖网络。
 
 重新录制快照：
 
