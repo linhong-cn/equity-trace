@@ -1131,6 +1131,202 @@ def analyze_expectation(
     }
 
 
+# ---------------------------------------------------------------- 3b2. 预期修正雷达
+
+# 评级极性：用于观察研报语气迁移，不参与任何买卖建议。
+BULLISH_RATINGS = {"买入", "强烈买入", "增持", "跑赢行业", "优于大市",
+                   "强烈推荐", "推荐", "跑赢大盘"}
+BEARISH_RATINGS = {"沽出", "卖出", "减持", "跑输行业", "跑输大盘", "看空", "沽售"}
+
+
+def _avg(values: list[float]) -> Optional[float]:
+    return sum(values) / len(values) if values else None
+
+
+def _sd(values: list[float]) -> Optional[float]:
+    """样本标准差（n-1）；单点返回缺失而非 0。"""
+    if len(values) < 2:
+        return None
+    mean = _avg(values)
+    if mean is None:
+        return None
+    return math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1))
+
+
+def analyze_revision_radar(
+    brokers: dict[str, Any],
+    raw_bars: list[dict[str, Any]],
+    audit: AuditContext,
+) -> dict[str, Any]:
+    """券商预期修正雷达：研报日期序列 × 同期股价，判定预期/价格背离象限。
+
+    brokers.forecasts 原本带 date 字段，此前只被去重后拍成静态表格，时间序列
+    信息被完全丢弃。这里按日期切片还原一致预期的演化路径，并与同日（或之前
+    最近交易日）收盘价对齐，回答「卖方在什么时候改口，市场当时怎么反应」。
+
+    所有输出均为观察性描述，不含买卖建议；样本不足时显式返回 available=False。
+    """
+    rows = [r for r in (brokers.get("forecasts") or [])
+            if str(r.get("date") or "")[:10]]
+    if len(rows) < 2:
+        return {"available": False, "reason": "券商研报缺少 2 条以上带日期记录"}
+
+    # 主分析财年：日期切片覆盖最多者，平手时取最近财年。
+    fy_dates: dict[str, set[str]] = {}
+    for r in rows:
+        fy = str(r.get("fy") or "").strip()
+        if fy:
+            fy_dates.setdefault(fy, set()).add(str(r["date"])[:10])
+    if not fy_dates:
+        return {"available": False, "reason": "券商研报缺少财年字段"}
+    primary_fy = sorted(fy_dates, key=lambda f: (-len(fy_dates[f]), f))[0]
+
+    def slices(fy: str) -> list[dict[str, Any]]:
+        by_date: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            if str(r.get("fy") or "").strip() != fy:
+                continue
+            by_date.setdefault(str(r["date"])[:10], []).append(r)
+        out: list[dict[str, Any]] = []
+        for d in sorted(by_date):
+            recs = by_date[d]
+            eps = [_num(x.get("eps")) for x in recs]
+            eps = [v for v in eps if v is not None and v > 0]
+            targets = [_num(x.get("target")) for x in recs]
+            targets = [v for v in targets if v is not None and v > 0]
+            ratings: dict[str, int] = {}
+            for x in recs:
+                key = str(x.get("rating") or "未评级")
+                ratings[key] = ratings.get(key, 0) + 1
+            bull = sum(n for k, n in ratings.items() if k in BULLISH_RATINGS)
+            bear = sum(n for k, n in ratings.items() if k in BEARISH_RATINGS)
+            unrated = sum(n for k, n in ratings.items()
+                          if k in ("未评级", "--", "-", "—", "None"))
+            out.append({
+                "date": d, "n": len(recs),
+                "eps_avg": _avg(eps), "eps_sd": _sd(eps),
+                "eps_cv": _safe_div(_sd(eps), _avg(eps)),
+                "target_avg": _avg(targets),
+                "rating_counts": ratings,
+                "bull": bull, "bear": bear, "unrated": unrated,
+                "neutral": len(recs) - bull - bear - unrated,
+            })
+        return out
+
+    snaps = slices(primary_fy)
+    if len(snaps) < 2:
+        return {"available": False, "reason": f"{primary_fy} 财年只有 1 个研报日期切片"}
+    first, last = snaps[0], snaps[-1]
+
+    prices: list[tuple[str, float]] = []
+    for b in raw_bars or []:
+        d = str(core._pick(b, "date") or "")[:10]
+        c = _num(core._pick(b, "close"))
+        if d and c is not None:
+            prices.append((d, c))
+    prices.sort()
+
+    def price_on_or_before(d: str) -> Optional[tuple[str, float]]:
+        hit = None
+        for pd, pc in prices:
+            if pd > d:
+                break
+            hit = (pd, pc)
+        return hit
+
+    p_first, p_last = price_on_or_before(first["date"]), price_on_or_before(last["date"])
+    eps_chg = (_safe_div(last["eps_avg"] - first["eps_avg"], abs(first["eps_avg"]))
+               if first["eps_avg"] is not None and last["eps_avg"] is not None else None)
+    target_chg = (_safe_div(last["target_avg"] - first["target_avg"], abs(first["target_avg"]))
+                  if first["target_avg"] is not None and last["target_avg"] is not None else None)
+    price_chg = (_safe_div(p_last[1] - p_first[1], p_first[1])
+                 if p_first and p_last else None)
+    bull_first = _safe_div(first["bull"], first["n"])
+    bull_last = _safe_div(last["bull"], last["n"])
+    bull_shift = (bull_last - bull_first) if (bull_first is not None and bull_last is not None) else None
+    # 离散度取首尾「样本数≥2」的有效切片：单点无法算标准差，不应把有效切片浪费掉。
+    cv_snaps = [s for s in snaps if s["eps_cv"] is not None]
+    cv_first = cv_snaps[0]["eps_cv"] if cv_snaps else None
+    cv_last = cv_snaps[-1]["eps_cv"] if len(cv_snaps) >= 2 else None
+    if cv_first is not None and cv_last is not None:
+        dispersion = "收敛" if cv_last < cv_first * 0.9 else "发散" if cv_last > cv_first * 1.1 else "基本稳定"
+        dispersion_note = (f'{cv_snaps[0]["date"]} → {cv_snaps[-1]["date"]}'
+                           f'（{len(cv_snaps)} 个有效切片）')
+    else:
+        dispersion = "无法判断"
+        dispersion_note = "有效切片不足 2 个"
+
+    # 四象限：3% 为方向阈值，避免把噪音当信号。
+    def direction(v: Optional[float]) -> str:
+        if v is None:
+            return "flat"
+        if v > 0.03:
+            return "up"
+        if v < -0.03:
+            return "down"
+        return "flat"
+
+    quadrants = {
+        ("down", "down"): ("预期与价格同步下修", "danger",
+                        "卖方持续下调盈利预测，股价同期同向下行；预期与定价方向一致。"),
+        ("up", "up"): ("预期与价格同步上修", "info",
+                    "卖方上调盈利预测，股价同期同向上行；预期与定价方向一致。"),
+        ("down", "up"): ("预期下修但价格上行", "warn",
+                      "盈利预测被下调而股价仍上行，两者背离；需核查是否已透支预期。"),
+        ("up", "down"): ("预期上修但价格下行", "warn",
+                      "盈利预测被上调而股价反而下行，两者背离；需核查市场是否不认可预测。"),
+    }
+    signal, severity, explanation = quadrants.get(
+        (direction(eps_chg), direction(price_chg)),
+        ("方向不明确", "info", "盈利预测或股价变动未达到 3% 判定阈值，暂不给出象限结论。"))
+
+    # 最新研报日之后的市场反应：独立于象限，回答「报告发布后市场是否消化」。
+    last_price = prices[-1] if prices else None
+    post_report_chg = (_safe_div(last_price[1] - p_last[1], p_last[1])
+                       if p_last and last_price and last_price[0] > p_last[0] else None)
+
+    if eps_chg is not None and eps_chg <= -0.10:
+        audit.add("券商盈利预测显著下修",
+                  f"{primary_fy} 财年一致预期 EPS 自 {first['date']} 至 {last['date']} "
+                  f"变动 {_pct(eps_chg, 1)}，报告已纳入预期修正雷达", "medium")
+    if target_chg is not None and target_chg <= -0.10:
+        audit.add("券商目标价显著下调",
+                  f"目标均价自 {_pct(target_chg, 1)}；仅作卖方观点记录，不构成目标价结论", "medium")
+    target_avg_missing = first["target_avg"] is None and last["target_avg"] is None
+    if target_avg_missing:
+        audit.add("研报目标价字段缺失", "当前券商接口未披露目标价，修正雷达仅使用 EPS 与评级", "info")
+
+    def clean(s: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "date": s["date"], "n": s["n"],
+            "eps_avg": _r(s["eps_avg"], 3), "eps_sd": _r(s["eps_sd"], 3),
+            "eps_cv": _r(s["eps_cv"], 4), "target_avg": _r(s["target_avg"], 2),
+            "rating_counts": s["rating_counts"],
+            "bull": s["bull"], "bear": s["bear"], "neutral": s["neutral"],
+            "unrated": s["unrated"],
+            "price": (price_on_or_before(s["date"]) or (None, None))[1],
+            "price_date": (price_on_or_before(s["date"]) or (None, None))[0],
+        }
+
+    return {
+        "available": True, "primary_fy": primary_fy,
+        "first_date": first["date"], "last_date": last["date"],
+        "window_days": (datetime.strptime(last["date"], "%Y-%m-%d") -
+                        datetime.strptime(first["date"], "%Y-%m-%d")).days,
+        "snapshots": [clean(s) for s in snaps],
+        "eps_change": _r(eps_chg, 4), "target_change": _r(target_chg, 4),
+        "price_change": _r(price_chg, 4), "bull_ratio_shift": _r(bull_shift, 4),
+        "bear_ratio_shift": _r(_safe_div(last["bear"], last["n"]) -
+                               _safe_div(first["bear"], first["n"]), 4),
+        "dispersion": dispersion, "dispersion_first": _r(cv_first, 4),
+        "dispersion_last": _r(cv_last, 4), "dispersion_note": dispersion_note,
+        "signal": signal, "severity": severity, "explanation": explanation,
+        "post_report_change": _r(post_report_chg, 4),
+        "latest_price_date": last_price[0] if last_price else None,
+        "target_available": not target_avg_missing,
+    }
+
+
 # ---------------------------------------------------------------- 3c. 市场风险面板
 
 def analyze_market_risk(
@@ -1804,6 +2000,7 @@ def build_full_report(
     close_series = [_bar_close(b) for b in raw_bars]
     risk = analyze_market_risk(base["technicals"], info, funds, mcap,
                                [c for c in close_series if c is not None], audit)
+    revision = analyze_revision_radar(brokers, raw_bars, audit)
 
     # 真实行情来源只信采集适配器回传的元数据，不再从审计标题猜测。
     bar_source = base.get("bar_source") or {}
@@ -1847,6 +2044,7 @@ def build_full_report(
         },
         "base": base, "ak": ak, "yf": yf, "ttm": {k: v for k, v in ttm_block.items() if k != "_annual"},
         "fundamentals": funds, "valuation": valuation, "expect": exp, "risk": risk,
+        "revision": revision,
         "extras": {"interim": _interim_view(ak), "broker_forecasts": brokers.get("forecasts", []),
                    "broker_summary": brokers.get("summary", {})},
         "diff": diff, "coverage": coverage, "provenance": provenance,
@@ -2172,6 +2370,78 @@ def _svg_pe_compare(matrix: list[dict[str, Any]]) -> str:
         parts.append(f'<text x="8" y="{y+17}" fill="#94a3b8" font-size="10">{_e(r["label"][:18])}</text>')
         parts.append(f'<rect x="190" y="{y+6}" width="{bw:.1f}" height="15" rx="3" fill="#a78bfa" opacity="0.8"/>')
         parts.append(f'<text x="{190+bw+8:.1f}" y="{y+18}" fill="#e5e7eb" font-size="10">{r["pe"]:.2f}x</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _svg_revision_radar(rev: dict[str, Any]) -> str:
+    """一致预期 EPS（左轴）vs 股价 / 目标均价（右轴）随研报日期的演化。"""
+    snaps = [s for s in (rev.get("snapshots") or []) if _num(s.get("eps_avg")) is not None]
+    if len(snaps) < 2:
+        return '<p class="cap">研报日期切片不足，未绘制修正雷达图。</p>'
+    w, h, l, r, top, bottom = 680, 250, 52, 58, 26, 46
+    plot_w, plot_h = w - l - r, h - top - bottom
+    eps_vals = [_num(s["eps_avg"]) for s in snaps]
+    px_vals = [_num(s.get("price")) for s in snaps if _num(s.get("price")) is not None]
+    eps_lo, eps_hi = min(eps_vals), max(eps_vals)
+    eps_pad = (eps_hi - eps_lo) * 0.18 or max(abs(eps_hi) * 0.05, 0.1)
+    eps_lo, eps_hi = eps_lo - eps_pad, eps_hi + eps_pad
+    px = px_vals or [0.0]
+    px_lo, px_hi = min(px), max(px)
+    px_pad = (px_hi - px_lo) * 0.18 or max(px_hi * 0.05, 1)
+    px_lo, px_hi = px_lo - px_pad, px_hi + px_pad
+
+    def x(i: int) -> float:
+        return l + (i + 0.5) * plot_w / len(snaps)
+
+    def ye(v: float) -> float:
+        return top + (eps_hi - v) / (eps_hi - eps_lo) * plot_h
+
+    def yp(v: float) -> float:
+        return top + (px_hi - v) / (px_hi - px_lo) * plot_h
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" '
+             f'aria-label="券商一致预期与股价演化雷达图">']
+    for g in range(4):
+        gy = top + g * plot_h / 3
+        ev = eps_hi - g * (eps_hi - eps_lo) / 3
+        pv = px_hi - g * (px_hi - px_lo) / 3
+        parts.append(f'<line x1="{l}" y1="{gy:.1f}" x2="{w-r}" y2="{gy:.1f}" '
+                     f'stroke="rgba(148,163,184,.28)" stroke-width="1"/>'
+                     f'<text x="{l-6}" y="{gy+4:.1f}" fill="#94a3b8" font-size="9" '
+                     f'text-anchor="end">{ev:.2f}</text>'
+                     f'<text x="{w-r+6}" y="{gy+4:.1f}" fill="#94a3b8" font-size="9">{pv:.0f}</text>')
+
+    eps_pts = " ".join(f"{x(i):.1f},{ye(_num(s['eps_avg'])):.1f}" for i, s in enumerate(snaps))
+    parts.append(f'<polyline points="{eps_pts}" fill="none" stroke="#a78bfa" stroke-width="2.5"/>')
+    for i, s in enumerate(snaps):
+        parts.append(f'<circle cx="{x(i):.1f}" cy="{ye(_num(s["eps_avg"])):.1f}" r="3.5" fill="#a78bfa"/>')
+        parts.append(f'<text x="{x(i):.1f}" y="{ye(_num(s["eps_avg"]))-9:.1f}" fill="#a78bfa" '
+                     f'font-size="9" text-anchor="middle">{_num(s["eps_avg"]):.2f}</text>')
+        parts.append(f'<text x="{x(i):.1f}" y="{h-24}" fill="#94a3b8" font-size="9" '
+                     f'text-anchor="middle">{_e(str(s["date"])[5:])}</text>')
+        parts.append(f'<text x="{x(i):.1f}" y="{h-10}" fill="#94a3b8" font-size="8" '
+                     f'text-anchor="middle">n={s["n"]}</text>')
+
+    price_pairs = [(i, _num(s.get("price"))) for i, s in enumerate(snaps)
+                   if _num(s.get("price")) is not None]
+    if len(price_pairs) >= 2:
+        pts = " ".join(f"{x(i):.1f},{yp(v):.1f}" for i, v in price_pairs)
+        parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2"/>')
+        for i, v in price_pairs:
+            parts.append(f'<circle cx="{x(i):.1f}" cy="{yp(v):.1f}" r="3" fill="#38bdf8"/>')
+    target_pairs = [(i, _num(s.get("target_avg"))) for i, s in enumerate(snaps)
+                    if _num(s.get("target_avg")) is not None]
+    if len(target_pairs) >= 2:
+        pts = " ".join(f"{x(i):.1f},{yp(v):.1f}" for i, v in target_pairs)
+        parts.append(f'<polyline points="{pts}" fill="none" stroke="#f59e0b" stroke-width="1.6" '
+                     'stroke-dasharray="4 3"/>')
+
+    parts.append(f'<text x="{l}" y="{top-8}" fill="#a78bfa" font-size="9">左轴 EPS({rev.get("primary_fy", "")}E)</text>')
+    parts.append(f'<text x="{w-r}" y="{top-8}" fill="#38bdf8" font-size="9" text-anchor="end">'
+                 '右轴 股价 / 目标均价</text>')
+    parts.append(f'<text x="{l}" y="{h-2}" fill="#94a3b8" font-size="8">'
+                 '紫=一致预期EPS · 蓝=研报日收盘 · 橙虚线=券商目标均价；横轴按研报日等距排列</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -2665,6 +2935,62 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                         '仅用于观察市场在为何种预期定价，不构成目标价。</p>'))
     else:
         out.append('<div class="card warn"><p>EPS 情景缺失，隐含价格矩阵未生成。</p></div>')
+
+    # ---- 04b 预期修正雷达（研报时间序列 × 股价）
+    rev = rep.get("revision") or {}
+    if rev.get("available"):
+        sev = rev.get("severity") or "info"
+        out.append('<h3 style="margin-top:22px">04b 预期修正雷达 · Revision Radar</h3>')
+        out.append('<p class="note">把带日期的券商研报还原成时间序列，与研报日股价对齐，'
+                   '观察「卖方何时改口、市场当时如何反应」。阈值 ±3%，仅为观察性描述，不含买卖建议。</p>')
+        out.append('<div class="grid4">')
+        for label, value, sub in [
+            ("预期 EPS 修正", f'<span class="{_cls(rev.get("eps_change"))}">{_sgn(rev.get("eps_change"))}</span>',
+             f'{esc(str(rev.get("first_date")))} → {esc(str(rev.get("last_date")))}'),
+            ("同期股价变动", f'<span class="{_cls(rev.get("price_change"))}">{_sgn(rev.get("price_change"))}</span>',
+             f'截至 {esc(str(rev.get("last_date")))} 最近交易日'),
+            ("目标均价修正", f'<span class="{_cls(rev.get("target_change"))}">{_sgn(rev.get("target_change"))}</span>'
+             if rev.get("target_available") else "—",
+             "券商观点记录" if rev.get("target_available") else "接口未披露"),
+            ("预期离散度", esc(str(rev.get("dispersion") or "—")),
+             f'CV {_f(rev.get("dispersion_first"), 3)} → {_f(rev.get("dispersion_last"), 3)} · '
+             f'{esc(str(rev.get("dispersion_note") or ""))}'),
+        ]:
+            out.append(f'<div class="card"><div class="cap">{esc(label)}</div>'
+                       f'<div class="big">{value}</div><div class="cap">{esc(sub)}</div></div>')
+        out.append("</div>")
+        out.append(card(
+            f'象限判定：{rev.get("signal") or "—"}',
+            "<p>" + esc(str(rev.get("explanation") or "")) + "</p>" +
+            kv("研报后股价反应", _sgn(rev.get("post_report_change")) +
+               f'（自 {esc(str(rev.get("last_date")))} 至 {esc(str(rev.get("latest_price_date") or "—"))}）') +
+            kv("看多评级占比迁移", _sgn(rev.get("bull_ratio_shift"))) +
+            kv("看空评级占比迁移", _sgn(rev.get("bear_ratio_shift"))) +
+            kv("覆盖切片", f'{len(rev.get("snapshots") or [])} 个日期 · '
+                           f'{esc(str(rev.get("primary_fy")))} 财年 · 窗口 {rev.get("window_days")} 天'),
+            sev))
+        out.append('<div class="chart">' + _svg_revision_radar(rev) + '</div>')
+        snaps = rev.get("snapshots") or []
+        if snaps:
+            head = "".join(f'<th>{esc(str(s["date"]))}<br><span class="cap">n={s["n"]}</span></th>'
+                           for s in snaps)
+            def row(label: str, key: str, fmt: Callable[[Any], str]) -> str:
+                return (f'<tr><td class="cap">{esc(label)}</td>' +
+                        "".join(f'<td class="num">{fmt(s.get(key))}</td>' for s in snaps) + "</tr>")
+            body = (row("一致预期 EPS", "eps_avg", lambda v: _f(v, 3)) +
+                    row("机构间标准差", "eps_sd", lambda v: _f(v, 3)) +
+                    row("离散系数 CV", "eps_cv", lambda v: _f(v, 3)) +
+                    row("目标均价", "target_avg", lambda v: _f(v, 2)) +
+                    row("研报日收盘", "price", lambda v: _f(v, 2)) +
+                    row("看多评级", "bull", lambda v: "—" if v is None else str(v)) +
+                    row("看空评级", "bear", lambda v: "—" if v is None else str(v)) +
+                    row("未评级", "unrated", lambda v: "—" if v is None else str(v)))
+            out.append(card("研报日期切片明细",
+                            '<table><thead><tr><th>指标</th>' + head + '</tr></thead><tbody>' +
+                            body + '</tbody></table>'))
+    else:
+        out.append('<div class="card warn"><p>预期修正雷达不可用：' +
+                   esc(str(rev.get("reason") or "研报时间序列不足")) + '</p></div>')
 
     # ---- 05 营运资本
     invdays = eff.get("inventory_days")
@@ -3189,6 +3515,37 @@ def self_test() -> None:
     assert ev.get("fact_count", 0) > 0 and ev.get("calculation_count", 0) > 0
     assert ev.get("raw_snapshot_hash", "").startswith("sha256:")
     checks.append("证据链: 动态 FY 标签 + Fact/Calculation/Claim + 快照哈希可用")
+
+    # 预期修正雷达：真实研报日期序列必须与股价对齐，且象限判定方向正确。
+    rev = rep.get("revision") or {}
+    assert rev.get("available"), rev.get("reason")
+    assert len(rev.get("snapshots") or []) >= 2
+    assert all(s.get("price") is not None for s in rev["snapshots"]), "研报日未对齐到收盘价"
+    assert rev["eps_change"] is not None and rev["eps_change"] < 0, "下修未被识别"
+    assert rev["target_change"] is not None and rev["target_change"] < 0, "目标价下调未被识别"
+    assert rev["signal"] == "预期与价格同步下修", rev["signal"]
+    assert "预期修正雷达" in htm and "一致预期与股价演化雷达图" in htm
+    # 四象限必须对称：同向/反向都不能被误判为同一结论。
+    def radar_case(px_first: float, px_last: float, eps_last: float) -> str:
+        case = {"forecasts": [
+            {"date": "2026-01-01", "fy": "2026", "broker": "B1",
+             "eps": 1.0, "rating": "中性", "target": None},
+            {"date": "2026-06-01", "fy": "2026", "broker": "B1",
+             "eps": eps_last, "rating": "买入", "target": None},
+            {"date": "2026-06-01", "fy": "2026", "broker": "B2",
+             "eps": eps_last, "rating": "买入", "target": None},
+        ]}
+        bars = [
+            {"Date": "2026-01-01", "Close": px_first},
+            {"Date": "2026-06-01", "Close": px_last},
+        ]
+        return analyze_revision_radar(case, bars, AuditContext())["signal"]
+    assert radar_case(100, 150, 1.5) == "预期与价格同步上修"
+    assert radar_case(150, 100, 1.5) == "预期上修但价格下行"
+    assert radar_case(100, 150, 0.8) == "预期下修但价格上行"
+    assert analyze_revision_radar({"forecasts": []}, [], AuditContext())["available"] is False
+    checks.append(f"预期修正雷达: {rev['window_days']} 天窗口，EPS {rev['eps_change']:+.1%} / "
+                  f"股价 {rev['price_change']:+.1%} → {rev['signal']}，四象限判定正确")
 
     for c in checks:
         print(f"PASS  {c}")
