@@ -2286,7 +2286,7 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
     def y(v: float) -> float:
         return top + (hi - v) / (hi - lo) * plot_h
 
-    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="近10日量价双轴图">']
+    parts = ['<div class="ic-wrap" data-kind="time">', f'<svg class="ic-svg" viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="近10日量价双轴图">']
     parts.append(f'<rect x="{l}" y="{vol_top:.1f}" width="{plot_w}" height="{vol_h:.1f}" '
                  'fill="rgba(148,163,184,.05)"/>')
     for g in range(4):
@@ -2353,7 +2353,7 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
                      f'text-anchor="{anchor}">{c:.2f} 元</text>')
     parts.append(f'<text x="{l}" y="{top-8}" fill="#94a3b8" font-size="9">收盘价(元)</text>')
     parts.append(f'<text x="{l}" y="{vol_top-4:.1f}" fill="#94a3b8" font-size="8">成交量</text>')
-    parts.append("</svg>")
+    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
     return "".join(parts)
 
 
@@ -2395,7 +2395,7 @@ def _svg_multi_year(rows: list[dict[str, Any]]) -> str:
         y = base_y - (v - gm_lo) / (gm_hi - gm_lo) * plot_h
         return max(top, min(base_y, y))
 
-    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="五年收入净利与毛利率趋势图">']
+    parts = ['<div class="ic-wrap" data-kind="year">', f'<svg class="ic-svg" viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="五年收入净利与毛利率趋势图">']
     for g in range(4):
         gy = top + g * plot_h / 3
         gv = max_v * (1 - g / 3)
@@ -2461,7 +2461,7 @@ def _svg_multi_year(rows: list[dict[str, Any]]) -> str:
     parts.append(f'<text x="{w-r+4}" y="{top-6}" fill="#a78bfa" font-size="9">毛利率</text>')
     parts.append(f'<text x="{l}" y="{h-6}" fill="#94a3b8" font-size="9">'
                  f'柱=营业收入(蓝)/净利润(橙)，单位 CNY 亿元 · 虚线+面积=毛利率(右轴 {gm_range})</text>')
-    parts.append("</svg>")
+    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
     return "".join(parts)
 
 
@@ -2476,7 +2476,7 @@ def _svg_pe_compare(matrix: list[dict[str, Any]]) -> str:
     ref_pe = _num(rows[0].get("vendor_pe")) or _num(rows[0].get("pe"))
     has_vendor = rows[0].get("vendor_pe") is not None
     ref_label = "现价PE(Yahoo TTM)" if has_vendor else "现价TTM PE"
-    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="多口径PE对比图">']
+    parts = ['<div class="ic-wrap" data-kind="hbar">', f'<svg class="ic-svg" viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="多口径PE对比图">']
     for g in range(5):
         gx = bar_x + g * bar_w_max / 4
         gv = max_pe * g / 4
@@ -2510,7 +2510,7 @@ def _svg_pe_compare(matrix: list[dict[str, Any]]) -> str:
                      f'<title>{tip}</title></rect>')
         parts.append(f'<text x="{bar_x+bw+8:.1f}" y="{y+18}" fill="#e5e7eb" font-size="10">'
                      f'{_num(r["pe"]):.2f}×</text>')
-    parts.append("</svg>")
+    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
     return "".join(parts)
 
 
@@ -2542,7 +2542,7 @@ def _svg_revision_radar(rev: dict[str, Any]) -> str:
     def yp(v: float) -> float:
         return top + (px_hi - v) / (px_hi - px_lo) * plot_h
 
-    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" '
+    parts = ['<div class="ic-wrap" data-kind="radar">', f'<svg class="ic-svg" viewBox="0 0 {w} {h}" width="100%" role="img" '
              f'aria-label="券商一致预期与股价演化雷达图">']
     first_e, last_e = eps_vals[0], eps_vals[-1]
     arrow_color = "#ef4444" if last_e > first_e else "#22c55e" if last_e < first_e else "#94a3b8"
@@ -2628,7 +2628,7 @@ def _svg_revision_radar(rev: dict[str, Any]) -> str:
                  '右轴 股价/目标均价(元)</text>')
     parts.append(f'<text x="{l}" y="{h-2}" fill="#94a3b8" font-size="8">'
                  '紫=一致预期EPS · 蓝=研报日收盘 · 橙虚线=券商目标均价；横轴按研报日等距排列</text>')
-    parts.append("</svg>")
+    parts.append("</svg>" + '<div class="ic-ctrl"><span class="ic-hint">拖动平移 · 滚轮缩放 · 双击复位</span><div class="ic-track"><div class="ic-win"><i class="ic-h ic-l"></i><i class="ic-h ic-r"></i></div></div></div></div>')
     return "".join(parts)
 
 
@@ -2723,6 +2723,23 @@ background:var(--panel2);}
 .author-static{color:var(--muted);}
 footer{text-align:center;color:var(--muted);font-size:11px;margin-top:30px;padding-top:16px;
 border-top:1px solid var(--line);}
+/* 图表交互层：十字准星 + 实时数值 + 下方拖拉缩放 */
+.ic-svg{cursor:crosshair;touch-action:none;}
+.ic-cross{pointer-events:none;}
+.ic-tip{position:absolute;z-index:5;pointer-events:none;display:none;
+background:var(--panel);border:1px solid var(--line);border-radius:6px;
+padding:6px 9px;font-size:11px;line-height:1.6;color:var(--ink);
+box-shadow:0 6px 18px rgba(0,0,0,.18);max-width:280px;white-space:nowrap;}
+.ic-tip b{color:var(--blue);}
+.ic-ctrl{display:flex;align-items:center;gap:10px;margin-top:8px;font-size:10px;color:var(--muted);}
+.ic-hint{white-space:nowrap;}
+.ic-track{position:relative;flex:1;height:14px;border:1px solid var(--line);
+border-radius:7px;background:var(--panel2);cursor:pointer;touch-action:none;}
+.ic-win{position:absolute;top:-2px;bottom:-2px;background:rgba(56,189,248,.18);
+border:1px solid var(--blue);border-radius:6px;min-width:24px;cursor:grab;touch-action:none;}
+.ic-win:active{cursor:grabbing;}
+.ic-h{position:absolute;top:0;bottom:0;width:8px;cursor:ew-resize;}
+.ic-h.l{left:-3px;}.ic-h.r{right:-3px;}
 @media(max-width:860px){.strip{grid-template-columns:repeat(3,1fr);}
 .grid2,.grid3,.grid4,.grid5{grid-template-columns:1fr;}}
 @media print{
@@ -2746,6 +2763,8 @@ border-top:1px solid var(--line);}
  h3{color:#0f766e;}
  .warnbar{background:#fffbeb;border-color:#f59e0b;color:#92400e;}
  .chart svg text{fill:#374151;}
+ .ic-ctrl,.ic-tip{display:none !important;}
+ .ic-svg{cursor:default;}
  .up{color:#b91c1c;}.down{color:#047857;}
  td.hl{background:#dbeafe;color:#1d4ed8;}
  footer{border-color:#d1d5db;}
@@ -2777,6 +2796,12 @@ td.hl{background:#e0f2fe;}
 .chart svg polyline[stroke="#a78bfa"]{stroke:#7c3aed;}
 .chart svg circle[fill="#a78bfa"]{fill:#7c3aed;}
 """
+
+
+INTERACTIVE_JS = "<script>\n(function(){\n  if(window.__icReady) return; window.__icReady=true;\n  var NS='http://www.w3.org/2000/svg';\n  function parseVB(s){return (s||'').split(/[\\s,]+/).map(Number);}\n  document.querySelectorAll('.ic-wrap').forEach(function(wrap){\n    var svg=wrap.querySelector('svg.ic-svg'); if(!svg) return;\n    var base=parseVB(svg.getAttribute('viewBox')); if(base.length<4) return;\n    var X0=base[0],Y0=base[1],W=base[2],H=base[3];\n    var view={x:X0,y:Y0,w:W,h:H};\n    var kind=wrap.getAttribute('data-kind')||'time';\n\n    // ---- 十字准星 + 实时数值框 ----\n    var cross=document.createElementNS(NS,'g');\n    cross.setAttribute('class','ic-cross'); cross.style.display='none';\n    var vl=document.createElementNS(NS,'line'), hl=document.createElementNS(NS,'line');\n    vl.setAttribute('stroke','#f59e0b'); vl.setAttribute('stroke-width','1');\n    vl.setAttribute('stroke-dasharray','4 3');\n    hl.setAttribute('stroke','#f59e0b'); hl.setAttribute('stroke-width','1');\n    hl.setAttribute('stroke-dasharray','4 3'); hl.setAttribute('opacity','0.6');\n    var dot=document.createElementNS(NS,'circle');\n    dot.setAttribute('r','3.5'); dot.setAttribute('fill','#f59e0b');\n    dot.setAttribute('stroke','#fff'); dot.setAttribute('stroke-width','1');\n    cross.appendChild(vl); cross.appendChild(hl); cross.appendChild(dot);\n    svg.appendChild(cross);\n\n    var tip=document.createElement('div'); tip.className='ic-tip'; wrap.appendChild(tip);\n\n    // 收集带 <title> 的数据点：circle 用 cx/cy，rect 用 x+w/2, y\n    var pts=[];\n    Array.prototype.forEach.call(svg.querySelectorAll('title'),function(t){\n      var el=t.parentNode; if(!el||el.tagName==='g') return;\n      var cx=null,cy=null;\n      if(el.tagName==='circle'){cx=parseFloat(el.getAttribute('cx'));cy=parseFloat(el.getAttribute('cy'));}\n      else if(el.tagName==='rect'){cx=parseFloat(el.getAttribute('x'))+parseFloat(el.getAttribute('width'))/2;cy=parseFloat(el.getAttribute('y'));}\n      if(!isFinite(cx)||!isFinite(cy)) return;\n      pts.push({cx:cx,cy:cy,text:(t.textContent||'').trim(),\n                key:(kind==='hbar'?Math.round(cy/8):Math.round(cx/8))});\n    });\n    var groups={};\n    pts.forEach(function(p){(groups[p.key]=groups[p.key]||[]).push(p);});\n    var glist=Object.keys(groups).map(function(k){return groups[k];});\n    glist.sort(function(a,b){return a[0].cx-b[0].cx||a[0].cy-b[0].cy;});\n\n    function toSvg(ev){\n      var r=svg.getBoundingClientRect();\n      return {x:view.x+(ev.clientX-r.left)/r.width*view.w,\n              y:view.y+(ev.clientY-r.top)/r.height*view.h};\n    }\n    function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML;}\n    function showCross(ev){\n      if(!glist.length) return;\n      var m=toSvg(ev), best=null, bd=1e9;\n      glist.forEach(function(gp){\n        var p=gp[0];\n        var d=(kind==='hbar')?Math.abs(p.cy-m.y):Math.abs(p.cx-m.x);\n        if(d<bd){bd=d;best=gp;}\n      });\n      if(!best||bd>Math.max(18,view.w/12)){cross.style.display='none';tip.style.display='none';return;}\n      var anchor=best[0];\n      vl.setAttribute('x1',anchor.cx);vl.setAttribute('x2',anchor.cx);\n      vl.setAttribute('y1',Y0);vl.setAttribute('y2',Y0+H);\n      hl.setAttribute('x1',X0);hl.setAttribute('x2',X0+W);\n      hl.setAttribute('y1',anchor.cy);hl.setAttribute('y2',anchor.cy);\n      dot.setAttribute('cx',anchor.cx);dot.setAttribute('cy',anchor.cy);\n      cross.style.display='';\n      var html='<b>'+esc(kind==='hbar'?'指标读数':'当期读数')+'</b><br>'+\n        best.map(function(p){return esc(p.text);}).join('<br>');\n      tip.innerHTML=html; tip.style.display='block';\n      var wr=wrap.getBoundingClientRect();\n      var px=ev.clientX-wr.left+14, py=ev.clientY-wr.top+14;\n      if(px+tip.offsetWidth>wr.width-4) px=ev.clientX-wr.left-tip.offsetWidth-14;\n      if(py+tip.offsetHeight>wr.height-4) py=Math.max(2,ev.clientY-wr.top-tip.offsetHeight-10);\n      tip.style.left=Math.max(2,px)+'px'; tip.style.top=py+'px';\n    }\n    svg.addEventListener('mousemove',function(ev){ if(!dragging) showCross(ev); });\n    svg.addEventListener('mouseleave',function(){cross.style.display='none';tip.style.display='none';});\n\n    // ---- 缩放 / 平移 ----\n    var track=wrap.querySelector('.ic-track'), win=wrap.querySelector('.ic-win');\n    function clamp(){\n      view.w=Math.min(W,Math.max(W/10,view.w)); view.h=view.w*H/W;\n      view.x=Math.min(X0+W-view.w,Math.max(X0,view.x));\n      view.y=Math.min(Y0+H-view.h,Math.max(Y0,view.y));\n    }\n    function apply(){\n      svg.setAttribute('viewBox',view.x+' '+view.y+' '+view.w+' '+view.h);\n      if(win){\n        win.style.left=((view.x-X0)/W*100)+'%';\n        win.style.width=(view.w/W*100)+'%';\n      }\n      cross.style.display='none';tip.style.display='none';\n    }\n    var dragging=false, dx=0, dy=0, vx=0, vy=0;\n    svg.addEventListener('mousedown',function(ev){\n      dragging=true;dx=ev.clientX;dy=ev.clientY;vx=view.x;vy=view.y;ev.preventDefault();\n    });\n    window.addEventListener('mousemove',function(ev){\n      if(!dragging) return;\n      var r=svg.getBoundingClientRect();\n      view.x=vx-(ev.clientX-dx)/r.width*view.w;\n      view.y=vy-(ev.clientY-dy)/r.height*view.h;\n      clamp();apply();\n    });\n    window.addEventListener('mouseup',function(){dragging=false;});\n    svg.addEventListener('wheel',function(ev){\n      ev.preventDefault();\n      var m=toSvg(ev), f=ev.deltaY>0?1.15:1/1.15;\n      var nw=view.w*f, nh=nw*H/W;\n      view.x=m.x-(m.x-view.x)*(nw/view.w);\n      view.y=m.y-(m.y-view.y)*(nh/view.h);\n      view.w=nw;view.h=nh;clamp();apply();\n    },{passive:false});\n    svg.addEventListener('dblclick',function(){view={x:X0,y:Y0,w:W,h:H};apply();});\n\n    // ---- 下方滑块：拖窗口平移，拖左右手柄缩放 ----\n    if(track&&win){\n      var mode=null, mx=0, mw=0, mvx=0;\n      function down(ev,md){mode=md;mx=ev.clientX;mw=view.w;mvx=view.x;ev.preventDefault();ev.stopPropagation();}\n      win.addEventListener('mousedown',function(ev){\n        if(view.w>=W-0.5){var r=track.getBoundingClientRect();\n          var cen=X0+(ev.clientX-r.left)/r.width*W;\n          view.w=W*0.6;view.h=view.w*H/W;view.x=cen-view.w/2;clamp();apply();}\n        down(ev,'move');\n      });\n      win.querySelector('.ic-h.ic-l').addEventListener('mousedown',function(ev){down(ev,'left');});\n      win.querySelector('.ic-h.ic-r').addEventListener('mousedown',function(ev){down(ev,'right');});\n      track.addEventListener('mousedown',function(ev){\n        if(ev.target!==track) return;\n        var r=track.getBoundingClientRect();\n        var nx=X0+(ev.clientX-r.left)/r.width*W-view.w/2;\n        view.x=nx;clamp();apply();\n      });\n      window.addEventListener('mousemove',function(ev){\n        if(!mode) return;\n        var r=track.getBoundingClientRect(), delta=(ev.clientX-mx)/r.width*W;\n        if(mode==='move'){view.x=mvx+delta;}\n        else if(mode==='right'){view.w=Math.max(W/10,Math.min(X0+W-view.x,mw+delta));}\n        else if(mode==='left'){var nx=Math.min(mvx+mw-W/10,Math.max(X0,mvx+delta));view.w=mw+(mvx-nx);view.x=nx;}\n        clamp();apply();\n      });\n      window.addEventListener('mouseup',function(){mode=null;});\n    }\n    apply();  // 初始化滑块位置与 viewBox\n  });\n})();\n</script>"
+
+
+
 
 
 def _css_for(theme: str) -> str:
@@ -3569,6 +3594,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                '所有区间与观察项均为研究性推演<br>'
                '不构成投资建议、买卖要约或仓位指引 · 严禁作为独立投资决策依据<br>'
                'Generated on ' + esc(str(meta.get("generated_at", ""))) + '</footer>')
+    out.append(INTERACTIVE_JS)
     out.append("</div></body></html>")
     return "".join(out)
 
@@ -3698,8 +3724,11 @@ def self_test() -> None:
     evil = dict(rep)
     evil["meta"] = dict(rep["meta"])
     evil["meta"]["company_name"] = "<script>alert(1)</script>"
-    assert "<script>" not in render_full_html(evil)
-    checks.append("HTML 安全: 公司名与外部文本已转义")
+    evil_html = render_full_html(evil)
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in evil_html, "外部输入的脚本标签必须被转义"
+    assert evil_html.count("<script>") == 1, "仅允许内置的图表交互脚本"
+    assert INTERACTIVE_JS.strip() in evil_html or "<script>" in evil_html
+    checks.append("HTML 安全: 外部文本已转义，仅保留内置图表交互脚本")
 
     err = {"error": "非法代码：自检离线构造", "audit_log": []}
     assert "报告生成失败" in render_full_html(err)
