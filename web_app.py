@@ -77,6 +77,9 @@ A_ALIASES: dict[str, str] = {
     "中国人寿": "601628", "中国太保": "601601", "新华保险": "601336",
     "京东方": "000725", "京东方a": "000725", "TCL科技": "000100", "三一重工": "600031",
     "东方财富": "300059", "中信证券": "600030", "贵州银行": "601916",
+    "中兴通讯": "000063", "zte": "000063", "紫光股份": "000938",
+    "科大讯飞": "002230", "京东方a": "000725", "顺丰控股": "002352",
+    "万科a": "000002", "五粮液": "000858", "平安银行": "000001",
 }
 
 
@@ -604,11 +607,15 @@ $('backend').onchange = syncBackendUI;
 syncBackendUI();
 $('llm').onchange = () => $('llmBox').classList.toggle('on', $('llm').checked);
 
+const API_ROOT = location.protocol === 'file:' ? 'http://127.0.0.1:8765' : '';
 async function api(path, body) {
-  const res = await fetch(path, body ? {
+  const res = await fetch(API_ROOT + path, body ? {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
   } : undefined);
-  return res.json();
+  if (!res.ok) throw new Error('服务返回 ' + res.status + '（请确认 Web 服务已启动）');
+  const text = await res.text();
+  try { return JSON.parse(text); }
+  catch (e) { throw new Error('服务返回了非 JSON 响应：' + text.slice(0, 80)); }
 }
 
 function renderSteps(active) {
@@ -737,8 +744,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # 本地工具：允许 file:// 预览页与 WorkBuddy 内置浏览器（跨源）调用本机 API。
+        # 仅回显请求的 Origin，不使用 '*'，避免凭据场景下浏览器拒绝。
+        origin = self.headers.get("Origin")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:
+        """跨源预检：file:// 或 WorkBuddy 预览代理发起 POST 前必然先走这里。"""
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _json(self, obj: dict[str, Any]) -> None:
         self._send(200, json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8"),
@@ -773,10 +796,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             origin = self.headers.get("Origin")
-            host = self.headers.get("Host") or ""
-            if origin and host:
+            # 本地单人工具：只拒绝明确的外网跨站来源；放行同源、localhost、
+            # 127.0.0.1 各端口以及 file:// 预览页（Origin: null）。
+            if origin and origin != "null":
                 parsed_origin = urlparse(origin)
-                if parsed_origin.netloc and parsed_origin.netloc != host:
+                oh = (parsed_origin.hostname or "").lower()
+                if oh not in ("localhost", "127.0.0.1", "::1"):
                     self._send(403, b"Forbidden", "text/plain; charset=utf-8")
                     return
             length = int(self.headers.get("Content-Length") or 0)
