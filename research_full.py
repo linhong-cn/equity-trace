@@ -2660,11 +2660,12 @@ border-radius:14px;padding:22px 26px;margin-bottom:14px;}
 h2{font-size:16px;margin:26px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line);}
 h2 .n{color:var(--blue);margin-right:8px;font-family:ui-monospace,monospace;}
 h3{font-size:13px;color:var(--teal);margin:18px 0 8px;}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
-.grid2>*,.grid3>*,.grid4>*{min-width:0;}
-.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;}
-.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;}
-.grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;}
+.grid2>*,.grid3>*,.grid4>*,.grid5>*{min-width:0;}
+.grid2>.card,.grid3>.card,.grid4>.card,.grid5>.card{margin-bottom:0;}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:12px;}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px;}
+.grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:12px;}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:15px 17px;margin-bottom:12px;}
 .card.accent{border-left:3px solid var(--blue);}
 .card.ok{border-left:3px solid var(--green);}
@@ -2697,8 +2698,8 @@ margin-bottom:7px;background:var(--panel2);}
 .audit .ttl{font-size:12px;font-weight:600;}
 .audit .det{font-size:11px;color:var(--muted);}
 .sev-high .ttl{color:var(--red);}.sev-medium .ttl{color:var(--gold);}.sev-info .ttl{color:var(--blue);}
-.chart{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;}
-details.evidence{border:1px solid var(--line);border-radius:8px;background:var(--panel2);margin-top:10px;}
+.chart{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:12px;}
+details.evidence{border:1px solid var(--line);border-radius:8px;background:var(--panel2);margin-top:10px;margin-bottom:12px;}
 details.evidence > summary{cursor:pointer;padding:10px 12px;font-size:12px;color:var(--blue);list-style:none;}
 details.evidence > summary::-webkit-details-marker{display:none;}
 details.evidence > summary::before{content:"▸ ";font-size:11px;}
