@@ -296,11 +296,18 @@ def generate_report(payload: dict[str, Any],
         return {"ok": False, "error": str(rep["error"])}
 
     report_html = rf.render_full_html(rep, theme=str(payload.get("theme") or "dark"))
+    fin = rep.get("fundamentals", {})
+    inc, eff = fin.get("income", {}), fin.get("efficiency", {})
+    val, exp, risk = rep.get("valuation", {}), rep.get("expect", {}), rep.get("risk", {})
+    z_list = rep.get("base", {}).get("price_zones", {}).get("zones", [])
+    b_mid = z_list[1].get("mid_price") if len(z_list) > 1 else None
+    fwd_pe = val["matrix"][1].get("pe") if len(val.get("matrix", [])) > 1 else None
     return {
         "ok": True,
         "html": report_html,
         "code": code,
         "market": market,
+        "actual_market": rep["meta"].get("market"),
         "quote_source": quote_source,
         "display": display,
         "company": rep["meta"].get("company_name"),
@@ -313,12 +320,33 @@ def generate_report(payload: dict[str, Any],
         "generated_at": rep["meta"].get("generated_at"),
         "cache_hit": bool(rep["meta"].get("cache_hit")),
         "elapsed": round(time.time() - started, 1),
-        "basis": rep["fundamentals"].get("basis"),
+        "basis": fin.get("basis"),
         "actual_quote_source": str(rep["base"].get("bar_source", {}).get("actual_source") or "—"),
         "data_quality": str(rep.get("data_quality", {}).get("status") or "—"),
+        "run_id": str(rep.get("evidence", {}).get("run_id") or ""),
         "evidence_hash": str(rep.get("evidence", {}).get("raw_snapshot_hash") or "—"),
         "estimate_labels": rep.get("estimate_labels", {}),
         "as_of": rep["meta"].get("as_of"),
+        "metrics": {
+            "currency": rep["meta"].get("trading_currency"),
+            "close": rep["base"]["technicals"].get("latest_close"),
+            "market_cap": risk.get("market_cap"),
+            "revenue_ttm": inc.get("revenue"),
+            "net_income_ttm": inc.get("net_income"),
+            "gross_margin": inc.get("gross_margin"),
+            "net_margin": inc.get("net_margin"),
+            "roe": eff.get("roe"),
+            "ocf_to_ni": eff.get("ocf_to_ni"),
+            "trailing_pe": val.get("trailing_pe"),
+            "forward_pe": fwd_pe,
+            "target_mean": val.get("target_mean"),
+            "expect_yoy_fy": exp.get("yoy_fy"),
+            "expect_yoy_h1": exp.get("yoy_h1"),
+            "mdd": risk.get("mdd"),
+            "var_95": risk.get("var_95_daily"),
+            "beta": risk.get("beta"),
+            "zone_b_mid": b_mid,
+        },
     }
 
 
@@ -331,6 +359,7 @@ MAX_BODY_BYTES = 64 * 1024
 MAX_CONCURRENT_JOBS = 2
 ACTIVE_JOBS = 0
 ACTIVE_JOBS_LOCK = threading.Lock()
+JOB_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 
 
 def _job_pct(step: int) -> int:
@@ -346,13 +375,16 @@ def _run_job(job_id: str, payload: dict[str, Any]) -> None:
                 job.update({"stage": label, "step": step, "pct": _job_pct(step)})
 
     global ACTIVE_JOBS
+    with JOBS_LOCK:
+        if job_id in JOBS:
+            JOBS[job_id].update({"stage": "排队等待空闲槽位…", "pct": 2})
+    if not JOB_SEMAPHORE.acquire(timeout=30):
+        with JOBS_LOCK:
+            JOBS[job_id].update({"status": "error", "pct": 100, "stage": "排队超时",
+                                 "error": "当前生成任务繁忙，请稍后再试",
+                                 "finished": time.time()})
+        return
     with ACTIVE_JOBS_LOCK:
-        if ACTIVE_JOBS >= MAX_CONCURRENT_JOBS:
-            with JOBS_LOCK:
-                JOBS[job_id].update({"status": "error", "pct": 100, "stage": "排队超限",
-                                     "error": "当前生成任务已满，请稍后再试",
-                                     "finished": time.time()})
-            return
         ACTIVE_JOBS += 1
     try:
         result = generate_report(payload, progress)
@@ -367,6 +399,7 @@ def _run_job(job_id: str, payload: dict[str, Any]) -> None:
     finally:
         with ACTIVE_JOBS_LOCK:
             ACTIVE_JOBS -= 1
+        JOB_SEMAPHORE.release()
 
 
 def _gc_jobs() -> None:
@@ -395,7 +428,8 @@ h1{font-size:22px;margin:0;}
 header .sub{color:var(--muted);font-size:12px;}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin-bottom:16px;}
 label{display:block;font-size:12px;color:var(--muted);margin:0 0 5px;}
-.row{display:grid;grid-template-columns:1.6fr 1fr 1fr;gap:14px;align-items:end;}
+.row{display:grid;grid-template-columns:1.5fr .7fr .9fr 1fr;gap:12px;align-items:end;}
+@media(max-width:780px){.row{grid-template-columns:1fr 1fr;}}
 input,select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:#fff;color:var(--ink);}
 input:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(37,99,235,.12);}
 .chips{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;}
@@ -446,7 +480,27 @@ body.dark .cand{background:#1e293b;color:#cbd5e1;}
 .meta{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:14px 0 10px;font-size:12px;color:var(--muted);}
 .meta b{color:#111827;}
 iframe{width:100%;height:900px;border:1px solid var(--line);border-radius:10px;background:#0b1120;}
-.actions{display:flex;gap:10px;margin-bottom:12px;}
+.actions{display:flex;gap:10px;margin-bottom:12px;flex-wrap:wrap;align-items:center;}
+.history-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;margin-bottom:12px;
+border:1px solid var(--line);border-radius:10px;background:var(--panel);}
+.history-bar .hl{font-size:12px;color:var(--muted);margin-right:4px;}
+.hist-item{border:1px solid var(--line);background:#f8fafc;color:var(--ink);border-radius:8px;padding:5px 10px;
+font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:border-color .15s,background .15s;}
+.hist-item:hover{border-color:var(--blue);color:var(--blue);}
+.hist-item.on{background:var(--blue);color:#fff;border-color:var(--blue);font-weight:600;}
+.hist-item .sub{font-size:10px;opacity:.78;}
+.cmp-bar{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.cmp-bar select{width:auto;padding:5px 8px;font-size:12px;}
+.cmp-panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-bottom:14px;}
+.cmp-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;gap:10px;}
+.cmp-head h3{margin:0;font-size:15px;}
+.cmp-tbl{width:100%;border-collapse:collapse;font-size:12.5px;}
+.cmp-tbl th,.cmp-tbl td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;}
+.cmp-tbl th{font-size:11px;color:var(--muted);font-weight:600;}
+.cmp-tbl td.num{text-align:right;font-variant-numeric:tabular-nums;}
+.cmp-up{color:var(--red);font-weight:600;}.cmp-down{color:var(--green);font-weight:600;}
+body.dark .hist-item{background:#0f172a;color:#cbd5e1;}
+body.dark .hist-item.on{background:var(--blue);color:#0b1120;}
 .hidden{display:none;}
 .tip{font-size:11px;color:var(--muted);margin-top:8px;line-height:1.6;}
 .tips{margin-top:8px;display:grid;gap:2px;}
@@ -513,6 +567,7 @@ body.dark .meta b{color:#e5e7eb;}
     <div><label>公司名 / 股票代码</label><input id="company" placeholder="例如：贵州茅台、泡泡玛特、600519、09992、比亚迪港股" autofocus></div>
     <div><label>行情天数</label><input id="days" type="number" value="500" min="30" max="2000"></div>
     <div><label>数据模式</label><select id="mode"><option value="real">真实数据（联网）</option><option value="demo">演示样例（离线）</option></select></div>
+    <div><label>历史时点 as_of（可选）</label><input id="asof" type="date" title="留空取最新；填 YYYY-MM-DD 裁剪该日之后数据"></div>
   </div>
   <div class="chips">
     <span class="chip" data-name="泡泡玛特" data-market="hk">泡泡玛特</span>
@@ -557,10 +612,14 @@ body.dark .meta b{color:#e5e7eb;}
   </div>
 </div>
 
+<div id="historyBar" class="history-bar hidden"></div>
+<div id="comparePanel" class="cmp-panel hidden"></div>
 <div id="result" class="hidden">
   <div class="meta" id="meta"></div>
   <div class="actions">
     <button class="ghost" id="download"><svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>下载 HTML</button>
+    <button class="ghost" id="downloadEv" disabled><svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M9 15h6M9 11h3"/></svg>导出证据 JSON</button>
+    <button class="ghost" id="copyMetrics"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制指标摘要</button>
     <button class="ghost" id="newtab"><svg class="ic" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg>新标签打开</button>
     <button class="ghost" id="print"><svg class="ic" viewBox="0 0 24 24"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 14h12v8H6z"/></svg>导出 PDF（打印）</button>
   </div>
@@ -603,6 +662,8 @@ function showCandidates(msg, list) {
   });
 }
 let lastHtml = '';
+let activeItem = null;
+const historyList = [];
 let stages = [];
 const THEME_ORDER = ['dark', 'light', 'random'];
 const THEME_ICON = {
@@ -756,6 +817,7 @@ async function generate(silent = false) {
       company, market: marketPref,
       quote_source: marketPref === 'hk' ? 'auto' : sourcePref,
       days: Number($('days').value) || 500,
+      as_of: $('asof').value.trim() || '',
       demo: $('mode').value === 'demo',
       no_cache: $('nocache').checked,
       llm: $('llm').checked,
@@ -787,28 +849,18 @@ async function generate(silent = false) {
     }
     if (!data || !data.ok) throw new Error((data && data.error) || '生成失败');
 
-    lastHtml = data.html;
-    $('frame').srcdoc = data.html;
-    if (!silent) $('meta').innerHTML =
-      '<span>公司 <b>' + esc(data.company || data.display) + '</b></span>' +
-      '<span>代码 <b>' + esc(data.code) + '</b></span>' +
-      '<span>市场 <b>' + esc(MARKET_LABEL[data.market] || '自动识别') + '</b></span>' +
-      '<span>行情源 <b>' + esc(SOURCE_LABEL[data.quote_source] || '自动') + '</b></span>' +
-      '<span>收盘 <b>' + (data.close == null ? '—' : data.close) + '</b></span>' +
-      '<span>日线 <b>' + data.bars + '</b> 根</span>' +
-      '<span>口径 <b>TTM</b></span>' +
-      '<span>取数 <b>' + (data.cache_hit ? '缓存' : '实时') + '</b></span>' +
-      '<span>耗时 <b>' + data.elapsed + 's</b></span>' +
-      '<span>归因 <b>' + esc(data.llm_used ? data.llm_backend : '模板') + '</b></span>' +
-      '<span>审计 <b>' + data.audit_count + '</b> 项</span>' +
-      '<span>完整度 <b>' + esc(data.data_quality || '—') + '</b></span>' +
-      '<span>实际行情源 <b>' + esc(data.actual_quote_source || '—') + '</b></span>' +
-      '<span>证据哈希 <b>' + esc(String(data.evidence_hash || '—').slice(0, 20)) + '</b></span>';
+    const item = Object.assign({id: Date.now() + '_' + Math.random().toString(36).slice(2, 6)}, data);
+    if (!silent) {
+      historyList.unshift(item);
+      if (historyList.length > 10) historyList.pop();
+    } else if (historyList.length) {
+      historyList[0] = item;
+    }
+    showReport(item, silent);
     if (!silent) {
       $('progressFill').style.width = '100%';
       $('progressFill').style.background = 'var(--green)';
       $('progressStage').innerHTML = '<b>100%</b> · 生成完成';
-      $('result').classList.remove('hidden');
       setStatus('生成完成，耗时 ' + data.elapsed + ' 秒。');
     }
   } catch (e) {
@@ -825,6 +877,116 @@ async function generate(silent = false) {
 }
 $('go').onclick = () => generate(false);
 
+function showReport(data, silent = false) {
+  activeItem = data;
+  lastHtml = data.html;
+  $('frame').srcdoc = data.html;
+  $('downloadEv').disabled = !data.run_id;
+  if (!silent) $('meta').innerHTML =
+    '<span>公司 <b>' + esc(data.company || data.display) + '</b></span>' +
+    '<span>代码 <b>' + esc(data.code) + '</b></span>' +
+    '<span>市场 <b>' + esc(MARKET_LABEL[data.market] || '自动识别') + '</b></span>' +
+    '<span>行情源 <b>' + esc(SOURCE_LABEL[data.quote_source] || '自动') + '</b></span>' +
+    (data.as_of ? '<span>时点 <b>' + esc(data.as_of) + '</b></span>' : '') +
+    '<span>收盘 <b>' + (data.close == null ? '—' : data.close) + '</b></span>' +
+    '<span>日线 <b>' + data.bars + '</b> 根</span>' +
+    '<span>口径 <b>TTM</b></span>' +
+    '<span>取数 <b>' + (data.cache_hit ? '缓存' : '实时') + '</b></span>' +
+    '<span>耗时 <b>' + data.elapsed + 's</b></span>' +
+    '<span>归因 <b>' + esc(data.llm_used ? data.llm_backend : '模板') + '</b></span>' +
+    '<span>审计 <b>' + data.audit_count + '</b> 项</span>' +
+    '<span>完整度 <b>' + esc(data.data_quality || '—') + '</b></span>' +
+    '<span>实际行情源 <b>' + esc(data.actual_quote_source || '—') + '</b></span>' +
+    '<span>证据哈希 <b>' + esc(String(data.evidence_hash || '—').slice(0, 20)) + '</b></span>';
+  $('result').classList.remove('hidden');
+  renderHistory();
+}
+
+function histLabel(it) {
+  const tag = it.as_of ? '@' + it.as_of : (it.data_mode === 'demo' ? '演示' : '最新');
+  return (it.company || it.code) + '(' + it.code + ' · ' + tag + ')';
+}
+
+function renderHistory() {
+  const bar = $('historyBar');
+  if (!historyList.length) { bar.classList.add('hidden'); return; }
+  bar.classList.remove('hidden');
+  const btns = historyList.map((it, idx) =>
+    '<button type="button" class="hist-item' + (activeItem && activeItem.id === it.id ? ' on' : '') +
+    '" data-hidx="' + idx + '"><span>' + esc(it.company || it.code) + '</span>' +
+    '<span class="sub">' + esc(it.code) + (it.as_of ? ' · ' + esc(it.as_of) : '') + '</span></button>'
+  ).join('');
+  let cmpHtml = '';
+  if (historyList.length >= 2) {
+    const opts = historyList.map((it, i) => '<option value="' + i + '">' + esc(histLabel(it)) + '</option>').join('');
+    cmpHtml = '<div class="cmp-bar"><select id="cmpA">' + opts + '</select>' +
+      '<span style="font-size:11px;color:var(--muted)">vs</span><select id="cmpB">' + opts + '</select>' +
+      '<button type="button" class="ghost" id="cmpBtn">并排对比</button></div>';
+  }
+  bar.innerHTML = '<span class="hl">本次会话记录</span>' + btns + cmpHtml;
+  bar.querySelectorAll('.hist-item').forEach(b => b.onclick = () => {
+    const it = historyList[Number(b.dataset.hidx)];
+    if (it) showReport(it, false);
+  });
+  if ($('cmpB')) $('cmpB').value = '1';
+  if ($('cmpBtn')) $('cmpBtn').onclick = () => renderCompare(Number($('cmpA').value), Number($('cmpB').value));
+}
+
+function fmtNum(v, kind) {
+  if (v == null || Number.isNaN(Number(v))) return '—';
+  const n = Number(v);
+  if (kind === 'pct') return (n * 100).toFixed(2) + '%';
+  if (kind === 'yi') return (n / 100).toFixed(2) + ' 亿';
+  if (kind === 'cap') return (n / 1e8).toFixed(2) + ' 亿';
+  if (kind === 'x') return n.toFixed(2) + 'x';
+  return n.toFixed(2);
+}
+
+function renderCompare(ia, ib) {
+  const a = historyList[ia], b = historyList[ib];
+  const panel = $('comparePanel');
+  if (!a || !b) return;
+  const ma = a.metrics || {}, mb = b.metrics || {};
+  const specs = [
+    ['最新收盘价', 'close', 'num'],
+    ['总市值', 'market_cap', 'cap'],
+    ['TTM 营业收入', 'revenue_ttm', 'yi'],
+    ['TTM 净利润', 'net_income_ttm', 'yi'],
+    ['毛利率 (TTM)', 'gross_margin', 'pct'],
+    ['净利率 (TTM)', 'net_margin', 'pct'],
+    ['ROE (TTM)', 'roe', 'pct'],
+    ['OCF / 净利', 'ocf_to_ni', 'x'],
+    ['PE (TTM 自算)', 'trailing_pe', 'x'],
+    ['PE (Forward)', 'forward_pe', 'x'],
+    ['卖方目标均价', 'target_mean', 'num'],
+    ['核心档 B 中位价', 'zone_b_mid', 'num'],
+    ['最大回撤', 'mdd', 'pct'],
+    ['单日 VaR (95%)', 'var_95', 'pct'],
+    ['Beta', 'beta', 'num'],
+  ];
+  const rows = specs.map(([label, key, kind]) => {
+    const va = ma[key], vb = mb[key];
+    let diff = '—', cls = '';
+    if (va != null && vb != null && !Number.isNaN(Number(va)) && !Number.isNaN(Number(vb))) {
+      const d = Number(va) - Number(vb);
+      if (kind === 'pct') diff = (d >= 0 ? '+' : '') + (d * 100).toFixed(2) + 'pp';
+      else if (kind === 'yi') diff = (d >= 0 ? '+' : '') + (d / 100).toFixed(2) + ' 亿';
+      else if (kind === 'cap') diff = (d >= 0 ? '+' : '') + (d / 1e8).toFixed(2) + ' 亿';
+      else diff = (d >= 0 ? '+' : '') + d.toFixed(2);
+      cls = d > 0 ? 'cmp-up' : d < 0 ? 'cmp-down' : '';
+    }
+    return '<tr><td>' + esc(label) + '</td><td class="num">' + esc(fmtNum(va, kind)) +
+      '</td><td class="num">' + esc(fmtNum(vb, kind)) + '</td><td class="num ' + cls + '">' + esc(diff) + '</td></tr>';
+  }).join('');
+  panel.innerHTML = '<div class="cmp-head"><h3>报告对比：' + esc(histLabel(a)) + ' vs ' + esc(histLabel(b)) +
+    '</h3><button type="button" class="ghost" id="cmpClose">关闭对比</button></div>' +
+    '<table class="cmp-tbl"><thead><tr><th>指标</th><th style="text-align:right">A：' + esc(histLabel(a)) +
+    '</th><th style="text-align:right">B：' + esc(histLabel(b)) +
+    '</th><th style="text-align:right">差值 (A − B)</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  panel.classList.remove('hidden');
+  $('cmpClose').onclick = () => panel.classList.add('hidden');
+}
+
 $('download').onclick = () => {
   if (!lastHtml) return;
   const blob = new Blob([lastHtml], {type:'text/html;charset=utf-8'});
@@ -832,6 +994,25 @@ $('download').onclick = () => {
   const a = document.createElement('a'); a.href = url;
   a.download = 'report_' + ($('company').value.trim().replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g,'_') || 'stock') + '.html';
   a.click(); URL.revokeObjectURL(url);
+};
+$('downloadEv').onclick = () => {
+  if (!activeItem || !activeItem.run_id) return;
+  window.open(API_ROOT + '/api/evidence/' + encodeURIComponent(activeItem.run_id), '_blank');
+};
+$('copyMetrics').onclick = async () => {
+  if (!activeItem) return;
+  const payload = {
+    company: activeItem.company, code: activeItem.code, as_of: activeItem.as_of,
+    data_quality: activeItem.data_quality, audit_count: activeItem.audit_count,
+    run_id: activeItem.run_id, evidence_hash: activeItem.evidence_hash,
+    metrics: activeItem.metrics,
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+    setStatus('已复制结构化指标摘要 JSON 到剪贴板。');
+  } catch (e) {
+    setStatus('复制失败：浏览器未授予剪贴板权限。', true);
+  }
 };
 $('newtab').onclick = () => {
   if (!lastHtml) return;
@@ -887,7 +1068,32 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/health":
-            self._send(200, b'{"ok":true}', "application/json; charset=utf-8")
+            with ACTIVE_JOBS_LOCK:
+                act = ACTIVE_JOBS
+            self._json({"ok": True, "active_jobs": act, "max_concurrent_jobs": MAX_CONCURRENT_JOBS})
+        elif path.startswith("/api/evidence/"):
+            import os, re
+            run_id = path.rsplit("/", 1)[-1]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", run_id):
+                self._send(400, b"Invalid run_id", "text/plain; charset=utf-8")
+                return
+            ev_path = os.path.join(rf.CACHE_DIR, "evidence", f"{run_id}.json")
+            if not os.path.isfile(ev_path):
+                self._send(404, b"Evidence not found", "text/plain; charset=utf-8")
+                return
+            with open(ev_path, "rb") as fh:
+                data = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", f'attachment; filename="evidence_{run_id}.json"')
+            self.send_header("Cache-Control", "no-store")
+            origin = self.headers.get("Origin")
+            if origin and _is_local_origin(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            self.wfile.write(data)
         elif path.startswith("/api/job/"):
             job_id = path.rsplit("/", 1)[-1]
             with JOBS_LOCK:

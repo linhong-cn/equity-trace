@@ -232,6 +232,22 @@ def compute_technicals(bars: list[Bar], audit: AuditContext) -> dict[str, Any]:
             }
         )
 
+    recent_120 = []
+    start_120 = max(1, len(bars) - 120)
+    for i in range(start_120, len(bars)):
+        bar = bars[i]
+        ret = returns[i - 1]
+        sma20_pt = _r2(sum(closes[i - 19 : i + 1]) / 20) if i >= 19 else None
+        recent_120.append(
+            {
+                "date": bar.date.isoformat(),
+                "close": _r2(bar.close),
+                "volume": int(bar.volume),
+                "pct_change": _r2(ret * 100),
+                "sma20": sma20_pt,
+            }
+        )
+
     return {
         "latest_date": latest.date.isoformat(),
         "latest_close": _r2(latest.close),
@@ -255,6 +271,7 @@ def compute_technicals(bars: list[Bar], audit: AuditContext) -> dict[str, Any]:
         "volume_structure": {"down_up_vol_ratio_20d": ratio},
         "extreme_drop_history": extreme,
         "recent_10_series": recent_10,
+        "recent_120_series": recent_120,
     }
 
 

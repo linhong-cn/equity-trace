@@ -878,8 +878,8 @@ def analyze_fundamentals(ttm_block: dict[str, Any], info: dict[str, Any], audit:
     roe_avg = _safe_div(net, (equity + prev_equity) / 2) if (equity is not None and prev_equity and net is not None) else None
     roe_end = _safe_div(net, equity)
 
-    # 存货周转：绝对阈值 120 天对基酒/地产/造船等行业恒真（茅台 28/28 年超线），
-    # 改用自己的年报历史分位 + 同比判断，避免「满格红条 + 持续恶化」这种首屏谎言。
+    # 存货周转：绝对阈值 120 天对长周期行业恒真，改用自身年报历史分位（≥5 期）
+    # + 周转天数较上年报变化率判断；不足 5 期退化为 unknown，不标红。
     annual_rows = ttm_block.get("_annual") or {}
     hist_days: list[tuple[str, float]] = []
     for period in sorted(annual_rows):
@@ -889,21 +889,31 @@ def analyze_fundamentals(ttm_block: dict[str, Any], info: dict[str, Any], audit:
             days = h_inv * 365 / h_cogs
             if days > 0:
                 hist_days.append((period, days))
+    inv_hist_ok = len(hist_days) >= 5
     inv_pct = (_safe_div(sum(1 for _, d in hist_days if d <= inv_days), len(hist_days))
-               if inv_days is not None and hist_days else None)
-    fy_inv = _num((ttm_block.get("fy") or {}).get("inventory"))
-    inv_yoy = _safe_div(inv - fy_inv, fy_inv) if (inv is not None and fy_inv) else None
-    trend5_from = hist_days[-5][1] if len(hist_days) >= 5 else None
+               if inv_days is not None and inv_hist_ok else None)
+    stock_p = str(ttm_block.get("stock_period") or "")
+    ref_fy_days: Optional[float] = None
+    if hist_days:
+        if stock_p and hist_days[-1][0] == stock_p and len(hist_days) >= 2:
+            ref_fy_days = hist_days[-2][1]
+        else:
+            ref_fy_days = hist_days[-1][1]
+    inv_yoy = _safe_div(inv_days - ref_fy_days, ref_fy_days) if (inv_days is not None and ref_fy_days) else None
+    trend5_from = hist_days[-5][1] if inv_hist_ok else None
     trend5_to = hist_days[-1][1] if hist_days else None
-    if inv_days is None or inv_pct is None:
+    if inv_days is None or not inv_hist_ok or inv_pct is None:
         inv_level = "unknown"
+        inv_source = "insufficient_history"
     elif inv_pct >= 0.90 and (inv_yoy or 0) > 0.10:
         inv_level = "danger"
+        inv_source = "self_hist_pct"
     elif inv_pct >= 0.75 or (inv_yoy or 0) > 0.20:
         inv_level = "warn"
+        inv_source = "self_hist_pct"
     else:
         inv_level = "normal"
-    inv_source = "self_28y_pct" if len(hist_days) >= 5 else "abs_120d"
+        inv_source = "self_hist_pct"
 
     net_cash = (cash - debt) if (cash is not None and debt is not None) else None
     if cash is not None and debt is None:
@@ -1318,19 +1328,21 @@ def analyze_revision_radar(
         ("up", "down"): ("预期上修但价格下行", "warn",
                       "盈利预测被上调而股价反而下行，两者背离；需核查市场是否不认可预测。"),
     }
-    _dir_e, _dir_p = direction(eps_chg), direction(price_chg)
-    signal, severity, explanation = quadrants.get((_dir_e, _dir_p), ("", "", ""))
-    if not signal:
-        signal, severity = "方向不明确", "info"
-        flat_bits = []
-        if _dir_e == "flat":
-            flat_bits.append(f"预期 EPS 变动 {_pct(eps_chg, 2)} 未达 ±3%")
-        if _dir_p == "flat":
-            flat_bits.append(f"股价变动 {_pct(price_chg, 2)} 未达 ±3%")
-        explanation = ("；".join(flat_bits) + "，暂不给出象限结论。"
-                       if flat_bits else "方向信号不足，暂不给出象限结论。")
     if not sample_ok:
-        explanation += " " + sample_note + "。"
+        signal, severity = "样本不足（暂不定象限）", "info"
+        explanation = sample_note + "，暂不给出一致预期象限结论。"
+    else:
+        _dir_e, _dir_p = direction(eps_pub), direction(price_chg)
+        signal, severity, explanation = quadrants.get((_dir_e, _dir_p), ("", "", ""))
+        if not signal:
+            signal, severity = "方向不明确", "info"
+            flat_bits = []
+            if _dir_e == "flat":
+                flat_bits.append(f"预期 EPS 变动 {_pct(eps_pub, 2)} 未达 ±3%")
+            if _dir_p == "flat":
+                flat_bits.append(f"股价变动 {_pct(price_chg, 2)} 未达 ±3%")
+            explanation = ("；".join(flat_bits) + "，暂不给出象限结论。"
+                           if flat_bits else "方向信号不足，暂不给出象限结论。")
 
     # 最新研报日之后的市场反应：独立于象限，回答「报告发布后市场是否消化」。
     last_price = prices[-1] if prices else None
@@ -1599,11 +1611,10 @@ def build_llm_prompt(rep: dict[str, Any]) -> str:
         fact_level("RSI", ind.get("rsi14"), 40, "处于低位", "未显示极端低位"),
         "- 三档参考区间顺序正常" if z.get("zone_order_valid") else "- 三档参考区间存在倒挂告警",
         fact_level("毛利率", fin["income"].get("gross_margin"), 0.4, "偏低", "处于较高水平"),
-        ("- 存货周转处自身历史偏低分位，同比未恶化"
-         if (q.get("inventory_days_pct") is not None and q["inventory_days_pct"] < 0.5
-             and (q.get("inventory_days_yoy") or 0) <= 0) else
-         "- 存货周转处自身历史偏高分位，需结合存货构成观察"
-         if q.get("inventory_days_pct") is not None else
+        ("- 存货周转处自身历史正常分位，未见显著恶化"
+         if q.get("inventory_level") == "normal" else
+         "- 存货周转处自身历史偏高分位或明显拉长，需结合存货构成观察"
+         if q.get("inventory_level") in ("warn", "danger") else
          "- 存货周转历史样本不足，不得据此下结论"),
         ("- 经营现金流对净利润覆盖数据缺失，不得据此下结论"
          if _num(fin["cashflow"].get("cash_conversion")) is None else
@@ -1651,12 +1662,15 @@ def template_narratives(rep: dict[str, Any]) -> dict[str, Any]:
     )
     _cur = str(exp.get("cur_label") or "上半年")
     _nxt = str(exp.get("next_label") or "隐含下半年").replace("隐含", "")
+    _inv_status = {
+        "normal": "未恶化", "warn": "偏高警戒", "danger": "显著恶化", "unknown": "样本不足"
+    }.get(str(eff.get("inventory_level") or "unknown"), "样本不足")
     _inv_txt = (
         f"存货周转 {_f(eff.get('inventory_days'), 1)} 天，处自身 {eff.get('inventory_hist_n')} 年年报 "
-        f"{eff['inventory_days_pct'] * 100:.1f} 分位，同比 {_pct(eff.get('inventory_days_yoy'), 1)}；"
-        + (f"近 5 年 {_f(eff.get('inventory_trend5_from'), 1)} → {_f(eff.get('inventory_trend5_to'), 1)} 天，需盯基酒/行业周期"
+        f"{eff['inventory_days_pct'] * 100:.1f} 分位，较上年报 {_sgn(eff.get('inventory_days_yoy'), 1)}（{_inv_status}）；"
+        + (f"近 5 年 {_f(eff.get('inventory_trend5_from'), 1)} → {_f(eff.get('inventory_trend5_to'), 1)} 天，需结合存货构成与行业周期观察。"
            if eff.get("inventory_trend5_from") is not None else "")
-        if eff.get("inventory_days_pct") is not None else "存货周转历史样本不足，无法判位"
+        if eff.get("inventory_days_pct") is not None else "存货周转历史年报不足 5 期，样本不足暂不判位。"
     )
     risk_text = (
         f"营运资本：{_inv_txt}"
@@ -2354,29 +2368,50 @@ def _chart_ctrl() -> str:
     )
 
 
+def _chart_data_table(headers: list[str], rows: list[list[str]], title: str = "数据表") -> str:
+    """图表无障碍数据表折叠面板（默认折叠，打印时隐藏）。"""
+    if not rows:
+        return ""
+    th = "".join(f"<th>{_e(h)}</th>" for h in headers)
+    tb = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return (f'<details class="chart-data"><summary>{_e(title)}（{len(rows)} 行）</summary>'
+            f'<div class="chart-data-wrap"><table><thead><tr>{th}</tr></thead>'
+            f'<tbody>{tb}</tbody></table></div></details>')
+
+
 def _svg_price_volume(series: list[dict[str, Any]]) -> str:
     if not series:
         return '<p class="cap">近 10 日行情缺失，未绘图。</p>'
-    w, h, l, r, top, bottom = 680, 206, 52, 52, 24, 30
+    w, h, l, r, top, bottom = 680, 214, 52, 52, 24, 30
     plot_w, plot_h = w - l - r, h - top - bottom
     pairs = [(i, _num(s.get("close"))) for i, s in enumerate(series)]
     pairs = [(i, c) for i, c in pairs if c is not None] or [(0, 0.0)]
     closes = [c for _, c in pairs]
     vols = [_num(s.get("volume")) or 0 for s in series]
-    lo, hi = min(closes), max(closes)
+    sma20_vals = [_num(s.get("sma20")) for s in series]
+    all_price = list(closes) + [v for v in sma20_vals if v is not None]
+    lo, hi = min(all_price), max(all_price)
     pad = (hi - lo) * 0.12 or max(abs(hi) * 0.02, 1)
     lo, hi = lo - pad, hi + pad
     max_vol = max(vols) or 1
     vol_top = top + plot_h * 0.70
     vol_h = top + plot_h - vol_top
+    n_pts = len(series)
+    bar_w = max(2.0, min(12.0, plot_w / max(1, n_pts) * 0.62))
+    # X 轴日期刻度：多日线时稀疏标注避免重叠
+    if n_pts <= 14:
+        tick_idxs = set(range(n_pts))
+    else:
+        step = max(1, n_pts // 6)
+        tick_idxs = set(range(0, n_pts, step)) | {n_pts - 1}
 
     def x(i: int) -> float:
-        return l + (i + 0.5) * plot_w / len(series)
+        return l + (i + 0.5) * plot_w / n_pts
 
     def y(v: float) -> float:
         return top + (hi - v) / (hi - lo) * plot_h
 
-    parts = ['<div class="ic-wrap" data-kind="time">', f'<svg class="ic-svg" viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="近10日量价双轴图">']
+    parts = ['<div class="ic-wrap" data-kind="time">', f'<svg class="ic-svg" viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="近{n_pts}日量价双轴图">']
     parts.append(f'<rect x="{l}" y="{vol_top:.1f}" width="{plot_w}" height="{vol_h:.1f}" '
                  'fill="rgba(148,163,184,.05)"/>')
     for g in range(4):
@@ -2400,17 +2435,23 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
         word = "涨" if up else "跌" if pct < 0 else "平"
         tip = (f'{_e(str(s.get("date", "")))} · 成交量 {vols[i]:,.0f} · '
                f'{word} {pct:+.2f}%')
-        parts.append(f'<rect x="{x(i)-6:.1f}" y="{top+plot_h-ch:.1f}" width="12" height="{ch:.1f}" '
-                     f'rx="1.5" fill="{color}" opacity="0.42"><title>{tip}</title></rect>')
-        parts.append(f'<text x="{x(i):.1f}" y="{h-9}" fill="#94a3b8" font-size="9" '
-                     f'text-anchor="middle">{_e(str(s.get("date", ""))[5:])}</text>')
+        parts.append(f'<rect x="{x(i)-bar_w/2:.1f}" y="{top+plot_h-ch:.1f}" width="{bar_w:.1f}" height="{ch:.1f}" '
+                     f'rx="1" fill="{color}" opacity="0.42"><title>{tip}</title></rect>')
+        if i in tick_idxs:
+            parts.append(f'<text x="{x(i):.1f}" y="{h-9}" fill="#94a3b8" font-size="9" '
+                         f'text-anchor="middle">{_e(str(s.get("date", ""))[5:])}</text>')
     area = ('M' + f'{x(pairs[0][0]):.1f},{top+plot_h:.1f} L' +
             ' L'.join(f'{x(pi):.1f},{y(c):.1f}' for pi, c in pairs) +
             f' L{x(pairs[-1][0]):.1f},{top+plot_h:.1f} Z')
     parts.append(f'<path d="{area}" fill="#38bdf8" fill-opacity="0.10" stroke="none"/>')
     pts = " ".join(f"{x(pi):.1f},{y(c):.1f}" for pi, c in pairs)
-    parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2.2" '
+    parts.append(f'<polyline points="{pts}" fill="none" stroke="#38bdf8" stroke-width="2" '
                  'stroke-linejoin="round"/>')
+    sma_pairs = [(i, v) for i, v in enumerate(sma20_vals) if v is not None]
+    if len(sma_pairs) >= 2:
+        sma_pts = " ".join(f"{x(si):.1f},{y(sv):.1f}" for si, sv in sma_pairs)
+        parts.append(f'<polyline points="{sma_pts}" fill="none" stroke="#f59e0b" stroke-width="1.3" '
+                     'stroke-dasharray="4 3" opacity="0.85"/>')
     last_y = y(closes[-1])
     parts.append(f'<line x1="{l}" y1="{last_y:.1f}" x2="{w-r}" y2="{last_y:.1f}" '
                  'stroke="#38bdf8" stroke-width="1" stroke-dasharray="6 4" opacity="0.55"/>'
@@ -2424,8 +2465,9 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
     for pi, c in pairs:
         s = series[pi]
         pct = _num(s.get("pct_change")) or 0.0
+        sma_txt = f' · SMA20 {_num(s.get("sma20")):.2f}' if _num(s.get("sma20")) is not None else ""
         tip = (f'{_e(str(s.get("date", "")))} · 收盘价 {c:.2f} 元 · '
-               f'涨跌 {pct:+.2f}% · 成交量 {vols[pi]:,.0f}')
+               f'涨跌 {pct:+.2f}%{sma_txt} · 成交量 {vols[pi]:,.0f}')
         if pi in idxs:
             parts.append(f'<circle cx="{x(pi):.1f}" cy="{y(c):.1f}" r="3" fill="#38bdf8" '
                          'stroke="#0ea5e9" stroke-width="0.8">'
@@ -2441,9 +2483,16 @@ def _svg_price_volume(series: list[dict[str, Any]]) -> str:
             ty = y(c) + 14
         parts.append(f'<text x="{x(pi):.1f}" y="{ty:.1f}" fill="#e5e7eb" font-size="9" '
                      f'text-anchor="{anchor}">{c:.2f} 元</text>')
-    parts.append(f'<text x="{l}" y="{top-8}" fill="#94a3b8" font-size="9">收盘价(元)</text>')
+    parts.append(f'<text x="{l}" y="{top-8}" fill="#94a3b8" font-size="9">收盘价(元)'
+                 f'{" · 橙虚线=SMA20" if len(sma_pairs) >= 2 else ""}</text>')
     parts.append(f'<text x="{l}" y="{vol_top-4:.1f}" fill="#94a3b8" font-size="8">成交量</text>')
-    parts.append("</svg>" + _chart_ctrl())
+    parts.append("</svg>" + _chart_ctrl() + "</div>")
+    tbl_rows = [
+        [_e(str(s.get("date", ""))), _f(s.get("close")), _sgn(s.get("pct_change")),
+         _f(s.get("sma20")) if s.get("sma20") is not None else "—", f"{int(_num(s.get('volume')) or 0):,}"]
+        for s in reversed(series[-30:])
+    ]
+    parts.append(_chart_data_table(["日期", "收盘价", "涨跌幅", "SMA20", "成交量"], tbl_rows, f"查看最近 {len(tbl_rows)} 日行情数据表"))
     return "".join(parts)
 
 
@@ -2551,7 +2600,14 @@ def _svg_multi_year(rows: list[dict[str, Any]]) -> str:
     parts.append(f'<text x="{w-r+4}" y="{top-6}" fill="#a78bfa" font-size="9">毛利率</text>')
     parts.append(f'<text x="{l}" y="{h-6}" fill="#94a3b8" font-size="9">'
                  f'柱=营业收入(蓝)/净利润(橙)，单位 CNY 亿元 · 虚线+面积=毛利率(右轴 {gm_range})</text>')
-    parts.append("</svg>" + _chart_ctrl())
+    parts.append("</svg>" + _chart_ctrl() + "</div>")
+    my_rows = [
+        [_e(str(r.get("period", ""))), _f(_num(r.get("revenue")) / 100.0 if _num(r.get("revenue")) is not None else None),
+         _f(_num(r.get("net_income")) / 100.0 if _num(r.get("net_income")) is not None else None),
+         _pct(r.get("gross_margin"), 1)]
+        for r in rows
+    ]
+    parts.append(_chart_data_table(["期间", "营业收入(亿)", "净利润(亿)", "毛利率"], my_rows, f"查看历年财务数据表"))
     return "".join(parts)
 
 
@@ -2855,7 +2911,7 @@ box-shadow:0 0 10px rgba(56,189,248,.22);}
 .ic-btn[aria-pressed="true"]{color:#e0f2fe;background:rgba(56,189,248,.22);
 border-color:#38bdf8;box-shadow:inset 0 0 12px rgba(56,189,248,.3);}
 .ic-btn:focus-visible{outline:1px solid #38bdf8;outline-offset:1px;}
-/* 科技感：网格底纹 + HUD 角标 + 扫描线 */
+/* 金融终端质感：微网格底纹 + HUD 角标 + 静态快照徽章（无扫描光束、无假实时绿点） */
 .chart{position:relative;overflow:hidden;}
 .chart::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.5;
 background-image:linear-gradient(rgba(56,189,248,.055) 1px,transparent 1px),
@@ -2867,18 +2923,38 @@ mask-image:linear-gradient(180deg,#000,transparent 78%);}
 pointer-events:none;z-index:4;}
 .ic-wrap::before{top:0;left:0;border-top:1px solid #38bdf8;border-left:1px solid #38bdf8;opacity:.7;}
 .ic-wrap::after{right:0;bottom:0;border-right:1px solid #38bdf8;border-bottom:1px solid #38bdf8;opacity:.7;}
-.ic-scan{position:absolute;top:0;left:-30%;width:30%;height:100%;pointer-events:none;z-index:3;
-background:linear-gradient(90deg,transparent,rgba(56,189,248,.07),transparent);}
-.ic-live{margin-left:auto;font-size:9px;letter-spacing:.16em;color:#38bdf8;opacity:.85;
+.ic-badge{margin-left:auto;font-size:9px;letter-spacing:.14em;color:#38bdf8;opacity:.85;
 pointer-events:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
 border:1px solid rgba(56,189,248,.3);border-radius:3px;padding:3px 6px;
 background:rgba(56,189,248,.08);white-space:nowrap;}
-.ic-live::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;
-background:#22c55e;box-shadow:0 0 6px #22c55e;margin-right:5px;vertical-align:1px;}
-@media(prefers-reduced-motion:no-preference){
-.ic-scan{animation:ic-scan 6s linear infinite;}
-@keyframes ic-scan{from{transform:translateX(0)}to{transform:translateX(440%)}}
-}
+/* 浮动章节导航栏 + 交互证据检查器 + 估值敏感性矩阵 + 图表数据表 */
+.toc-nav{position:sticky;top:8px;z-index:25;display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+padding:7px 10px;margin:0 0 14px;border:1px solid var(--line);border-radius:10px;
+background:rgba(15,23,42,.88);backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.22);}
+.toc-link{font-size:11px;color:var(--muted);text-decoration:none;padding:3px 8px;border-radius:6px;
+border:1px solid transparent;transition:color .14s,background .14s,border-color .14s;white-space:nowrap;}
+.toc-link:hover{color:var(--ink);background:rgba(56,189,248,.09);border-color:rgba(56,189,248,.25);}
+.toc-link.active{color:var(--blue);background:rgba(56,189,248,.16);border-color:rgba(56,189,248,.45);font-weight:600;}
+.toc-badge{font-size:10px;padding:0 5px;border-radius:999px;background:rgba(245,158,11,.18);color:var(--gold);margin-left:3px;}
+.ev-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 12px;padding:8px 10px;
+border:1px solid var(--line);border-radius:8px;background:var(--panel);}
+.ev-tabs{display:inline-flex;gap:4px;flex-wrap:wrap;}
+.ev-tab{font:inherit;font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);
+background:transparent;color:var(--muted);cursor:pointer;}
+.ev-tab.on{background:var(--blue);color:#0b1120;border-color:var(--blue);font-weight:600;}
+.ev-search{flex:1;min-width:160px;padding:5px 10px;border:1px solid var(--line);border-radius:6px;
+background:var(--panel2);color:var(--ink);font-size:11.5px;}
+.ev-copy{font:inherit;font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid var(--line);
+background:var(--panel2);color:var(--blue);cursor:pointer;}
+.ev-copy:hover{border-color:var(--blue);}
+.ev-sec.hidden,.ev-row.hidden{display:none;}
+.sens-tbl th,.sens-tbl td{text-align:center;font-size:11px;padding:6px 5px;}
+.sens-tbl td.sens-base{background:rgba(56,189,248,.18);border:1px solid var(--blue);font-weight:700;}
+.sens-sub{display:block;font-size:9.5px;opacity:.85;}
+details.chart-data{margin-top:8px;border-top:1px dashed var(--line);padding-top:6px;}
+details.chart-data > summary{cursor:pointer;font-size:11px;color:var(--muted);list-style:none;}
+details.chart-data > summary:hover{color:var(--blue);}
+.chart-data-wrap{max-height:240px;overflow:auto;margin-top:6px;}
 @media(max-width:860px){.strip{grid-template-columns:repeat(3,1fr);}
 .grid2,.grid3,.grid4,.grid5{grid-template-columns:1fr;}}
 @media print{
@@ -2902,8 +2978,9 @@ background:#22c55e;box-shadow:0 0 6px #22c55e;margin-right:5px;vertical-align:1p
  h3{color:#0f766e;}
  .warnbar{background:#fffbeb;border-color:#f59e0b;color:#92400e;}
  .chart svg text{fill:#374151;}
- .chart::before,.ic-wrap::before,.ic-wrap::after,.ic-scan,.ic-live{display:none !important;}
+ .chart::before,.ic-wrap::before,.ic-wrap::after,.ic-badge{display:none !important;}
  .ic-ctrl,.ic-tip{display:none !important;}
+ .toc-nav,.ev-toolbar,.chart-data{display:none !important;}
  .ic-svg{cursor:default;}
  .up{color:#b91c1c;}.down{color:#047857;}
  td.hl{background:#dbeafe;color:#1d4ed8;}
@@ -2943,9 +3020,11 @@ border-color:#0284c7;box-shadow:inset 0 0 10px rgba(2,132,199,.2);}
 .ic-tip{background:linear-gradient(160deg,rgba(255,255,255,.98),rgba(241,245,249,.97));
 border-color:rgba(2,132,199,.4);box-shadow:0 8px 24px rgba(15,23,42,.14);}
 .ic-tip b{color:#0369a1;}
-.ic-live{color:#0284c7;}
+.ic-badge{color:#0284c7;}
 .ic-wrap::before{border-color:#0284c7;}
 .ic-wrap::after{border-color:#0284c7;}
+.toc-nav{background:rgba(255,255,255,.92);box-shadow:0 6px 20px rgba(15,23,42,.08);}
+.ev-tab.on{color:#ffffff;}
 """
 
 
@@ -2968,13 +3047,16 @@ INTERACTIVE_JS = r"""<script>
     var view={x:X0,y:Y0,w:W,h:H};
     var kind=wrap.getAttribute('data-kind')||'time';
 
-    // ---- 科技感 HUD 装饰：扫描线 + LIVE 标记 ----
-    var scan=document.createElement('div'); scan.className='ic-scan'; wrap.appendChild(scan);
-    var live=document.createElement('div'); live.className='ic-live';
-    live.textContent=kind==='time'?'LIVE · PRICE FEED':
-      kind==='year'?'SIGNAL · FUNDAMENTALS':
-      kind==='hbar'?'VALUATION · MATRIX':'RISK · RADAR';
-    var ctrl=wrap.querySelector('.ic-ctrl'); if(ctrl) ctrl.appendChild(live); else wrap.appendChild(live);
+    // ---- 静态数据快照徽章（区分实时快照与 as_of 历史时点） ----
+    var repEl=document.querySelector('.report');
+    var asof=(repEl&&repEl.getAttribute('data-asof'))||'';
+    var badge=document.createElement('div'); badge.className='ic-badge';
+    var baseTag=kind==='time'?'PRICE':
+      kind==='year'?'FUNDAMENTALS':
+      kind==='hbar'?'VALUATION · MATRIX':'REVISION · RADAR';
+    badge.textContent=asof?('AS-OF · '+asof+' · '+baseTag):
+      (kind==='time'||kind==='year'?('SNAPSHOT · '+baseTag):baseTag);
+    var ctrl=wrap.querySelector('.ic-ctrl'); if(ctrl) ctrl.appendChild(badge); else wrap.appendChild(badge);
 
     // ---- 十字准星 + 实时数值框 ----
     var cross=document.createElementNS(NS,'g');
@@ -3126,6 +3208,75 @@ INTERACTIVE_JS = r"""<script>
     });
     apply();
   });
+
+  // ---- 浮动章节导航高亮 + 平滑滚动 ----
+  var tocLinks=[].slice.call(document.querySelectorAll('.toc-nav .toc-link'));
+  if(tocLinks.length){
+    var targets=tocLinks.map(function(a){
+      var id=(a.getAttribute('href')||'').replace(/^#/,'');
+      return id?document.getElementById(id):null;
+    }).filter(Boolean);
+    var setAct=function(id){
+      tocLinks.forEach(function(a){
+        a.classList.toggle('active',a.getAttribute('href')==='#'+id);
+      });
+    };
+    tocLinks.forEach(function(a){
+      a.addEventListener('click',function(ev){
+        var id=(a.getAttribute('href')||'').replace(/^#/,'');
+        var el=id?document.getElementById(id):null;
+        if(el){ev.preventDefault();el.scrollIntoView({behavior:'smooth',block:'start'});setAct(id);}
+      });
+    });
+    if('IntersectionObserver' in window && targets.length){
+      var io=new IntersectionObserver(function(entries){
+        entries.forEach(function(en){if(en.isIntersecting) setAct(en.target.id);});
+      },{rootMargin:'-18% 0px -70% 0px'});
+      targets.forEach(function(t){io.observe(t);});
+    }
+  }
+
+  // ---- 证据链检查器：分类筛选 + 搜索 + 一键复制 JSON ----
+  document.querySelectorAll('details.evidence').forEach(function(evBox){
+    var tabs=evBox.querySelectorAll('.ev-tab');
+    var search=evBox.querySelector('.ev-search');
+    var copyBtn=evBox.querySelector('.ev-copy');
+    var kind='all';
+    function filterEv(){
+      var q=(search?search.value:'').trim().toLowerCase();
+      evBox.querySelectorAll('.ev-sec').forEach(function(sec){
+        var sk=sec.getAttribute('data-ev-sec');
+        sec.classList.toggle('hidden',kind!=='all' && sk!==kind);
+      });
+      evBox.querySelectorAll('.ev-row').forEach(function(row){
+        var rk=row.getAttribute('data-ev-kind');
+        var txt=(row.getAttribute('data-ev-text')||row.textContent||'').toLowerCase();
+        var ok=(kind==='all'||rk===kind)&&(!q||txt.indexOf(q)>=0);
+        row.classList.toggle('hidden',!ok);
+      });
+    }
+    tabs.forEach(function(t){
+      t.addEventListener('click',function(){
+        kind=t.getAttribute('data-ev-tab')||'all';
+        tabs.forEach(function(x){x.classList.toggle('on',x===t);});
+        filterEv();
+      });
+    });
+    if(search) search.addEventListener('input',filterEv);
+    if(copyBtn){
+      copyBtn.addEventListener('click',function(){
+        var scriptEl=evBox.querySelector('script[type="application/json"]');
+        if(!scriptEl) return;
+        var raw=scriptEl.textContent||'';
+        if(navigator.clipboard&&navigator.clipboard.writeText){
+          navigator.clipboard.writeText(raw).then(function(){
+            var old=copyBtn.textContent;copyBtn.textContent='已复制 ✓';
+            setTimeout(function(){copyBtn.textContent=old;},1500);
+          });
+        }
+      });
+    }
+  });
 })();
 </script>"""
 
@@ -3177,17 +3328,67 @@ def _sgn(v: Any, n: int = 2, suffix: str = "%") -> str:
     return f"{x * 100:+.{n}f}{suffix}" if suffix == "%" else f"{x:+.{n}f}{suffix}"
 
 
+def _derive_next_check(rep: dict[str, Any]) -> dict[str, Any]:
+    """按市场 + 最新披露财报期动态推算下一次复核窗口，绝不硬编码具体年份。"""
+    meta = rep.get("meta") or {}
+    fund = rep.get("fundamentals") or {}
+    market = str(meta.get("market") or "hk").lower()
+    fy_p = str(fund.get("period") or "")[:10]
+    stock_p = str(fund.get("stock_period") or "")[:10]
+    if fy_p and len(fy_p) >= 10 and not fy_p.endswith("-12-31"):
+        return {
+            "date": None, "window": "下一期定期报告披露窗口",
+            "event": "下期定期报告复核",
+            "rule": "非 12 月结账财年，按公司公告节奏复核",
+            "source": "fiscal_calendar_fallback",
+        }
+    latest_p = stock_p or fy_p
+    if len(latest_p) >= 7 and latest_p[:4].isdigit() and latest_p[5:7].isdigit():
+        y, m = int(latest_p[:4]), int(latest_p[5:7])
+        if market == "cn":
+            if m <= 3:
+                event, window = f"{y} 年中报披露窗口", f"{y} 年 7–8 月"
+            elif m <= 6:
+                event, window = f"{y} 年三季报披露窗口", f"{y} 年 10 月"
+            elif m <= 9:
+                event, window = f"FY{y} 年报披露窗口", f"{y + 1} 年 3–4 月"
+            else:
+                event, window = f"{y + 1} 年一季报披露窗口", f"{y + 1} 年 4 月"
+        else:
+            if m <= 6:
+                event, window = f"FY{y} 年报披露窗口", f"{y + 1} 年 3 月"
+            elif m == 12:
+                event, window = f"{y + 1} 年中报披露窗口", f"{y + 1} 年 8 月"
+            else:
+                event, window = f"FY{y} 年报披露窗口", f"{y + 1} 年 3 月"
+        return {
+            "date": None, "window": window, "event": event,
+            "rule": "按交易所法定披露节奏推算；无财报日历字段时不硬写具体日",
+            "source": "exchange_calendar",
+        }
+    return {
+        "date": None, "window": "下一期定期报告披露窗口",
+        "event": "下期定期报告复核",
+        "rule": "缺少最新财报期字段，待公告披露后复核",
+        "source": "exchange_calendar",
+    }
+
+
 def build_thesis(rep: dict[str, Any]) -> Optional[dict[str, Any]]:
     """结构化论点卡（纯函数）：只用 rep 中已入册的 calc/fact，不上 LLM、不联网。
 
-    硬约束：每个 metric 必须能解析到 evidence.calculations 的 calculation_id；
-    样本不足的百分比不得上卡。做不到就返回 None（不渲染半张卡）。
+    硬约束：as_of 历史模式或数据不完整时不渲染估值论点卡；每个 metric 必须能解析到
+    evidence.calculations 的 calculation_id；做不到就返回 None（不渲染半张卡）。
     """
+    meta = rep.get("meta") or {}
+    quality = rep.get("data_quality") or {}
+    if meta.get("as_of") or quality.get("status") not in (None, "complete"):
+        return None
     ev = rep.get("evidence") or {}
     calcs = {c.get("metric"): c for c in ev.get("calculations", [])}
     facts = {f.get("fact_id"): f for f in ev.get("facts", [])}
     fund, val, risk = rep.get("fundamentals") or {}, rep.get("valuation") or {}, rep.get("risk") or {}
-    exp, meta = rep.get("expect") or {}, rep.get("meta") or {}
+    exp = rep.get("expect") or {}
     zones = (((rep.get("base") or {}).get("price_zones") or {}).get("zones") or [])
     zb = zones[1] if len(zones) > 1 else {}
     tech = ((rep.get("base") or {}).get("technicals") or {})
@@ -3217,13 +3418,10 @@ def build_thesis(rep: dict[str, Any]) -> Optional[dict[str, Any]]:
                _pct((fund.get("efficiency") or {}).get("roe"), 2), "TTM", "AkShare 财报"),
         metric("pe_ttm", "PE (TTM)", "pe_ttm", val.get("trailing_pe"),
                (_f(val.get("trailing_pe"), 2) + "x"), "TTM", "AkShare + yfinance"),
-        # as_of 模式会剥离 yfinance 实时 info，PE 无法入册时改用已入册的净利率，
-        # 保证卡片始终由 3 个有 calculation_id 的数字构成。
         metric("net_margin", "净利率", "net_margin", income.get("net_margin"),
                _pct(income.get("net_margin"), 2), "TTM", "AkShare 财报"),
     ]
     metrics = [m for m in candidates if m][:3]
-    metrics = [m for m in metrics if m]
     if len(metrics) < 3:
         return None
 
@@ -3239,11 +3437,17 @@ def build_thesis(rep: dict[str, Any]) -> Optional[dict[str, Any]]:
     threshold_ok = fail_threshold is not None and close is not None and fail_threshold != close
     premium = _safe_div(close - b_high, b_high) if b_high else None
     dist = _safe_div(fail_threshold - close, close) if threshold_ok else None
+    next_lbl = exp.get("next_label") or "隐含下期"
     if close is not None and b_high is not None:
-        _dir = "高于" if (premium or 0) >= 0 else "低于"
-        claim = (f"现价 {_f(close)} {_dir}基准档上沿 {_f(b_high)}"
-                 f"（{'+' if (premium or 0) >= 0 else ''}{abs(premium or 0) * 100:.1f}%）；"
-                 f"短期不便宜，真正的变量是{exp.get('next_label') or '隐含下期'}利润兑现。")
+        if close > b_high:
+            claim = (f"现价 {_f(close)} 高于基准档上沿 {_f(b_high)}"
+                     f"（{_sgn(premium, 1)}）；短期不便宜，真正的变量是{next_lbl}利润兑现。")
+        elif b_mid is not None and close < b_mid:
+            claim = (f"现价 {_f(close)} 低于基准档中位 {_f(b_mid)}"
+                     f"（距上沿 {_sgn(premium, 1)}）；已进入参考带偏低位置，核心验证{next_lbl}利润与失效阈值。")
+        else:
+            claim = (f"现价 {_f(close)} 处于基准档区间内"
+                     f"（距上沿 {_sgn(premium, 1)}）；估值接近参考带，重点验证{next_lbl}利润兑现。")
     else:
         claim = "基准档区间数据不足，暂不出具首屏判断。"
     falsifier = {
@@ -3275,10 +3479,7 @@ def build_thesis(rep: dict[str, Any]) -> Optional[dict[str, Any]]:
         "market": meta.get("market"), "claim_type": "valuation_position",
         "claim_text": claim, "claim_horizon": "短期",
         "metrics": metrics, "falsifier": falsifier,
-        "next_check": {"date": None, "window": "2027 年 3–4 月",
-                       "event": "FY2026 年报披露窗口",
-                       "rule": "交易所日历校准；无财报日历字段时不硬写具体日",
-                       "source": "exchange_calendar"},
+        "next_check": _derive_next_check(rep),
         "consensus_band": consensus,
         "lineage": {"run_id": ev.get("run_id"), "snapshot_hash": ev.get("raw_snapshot_hash"),
                     "template_version": "thesis_card_v1"},
@@ -3302,7 +3503,9 @@ def lint_thesis(card: Optional[dict[str, Any]], rep: dict[str, Any], htm: str) -
     c_high = _num((zones[2].get("range") or [None, None])[1]) if len(zones) > 2 else None
     f = card.get("falsifier") or {}
     ref_threshold = target_low or c_high
-    if not f.get("threshold_ok") or (ref_threshold is not None and abs(_num(f.get("threshold")) - ref_threshold) > 0.01):
+    f_thr = _num(f.get("threshold"))
+    if (not f.get("threshold_ok") or f_thr is None
+            or (ref_threshold is not None and abs(f_thr - ref_threshold) > 0.01)):
         codes.append("T02")
     kinds = {m.get("period_kind") for m in card.get("metrics") or []}
     if len(kinds) > 1 and "period-pill" not in htm:
@@ -3310,7 +3513,7 @@ def lint_thesis(card: Optional[dict[str, Any]], rep: dict[str, Any], htm: str) -
     claim = str(card.get("claim_text") or "")
     close = _num(((rep.get("base") or {}).get("technicals") or {}).get("latest_close"))
     if close is not None and zb_high is not None:
-        if "高于" in claim and close <= zb_high:
+        if ("高于" in claim or "短期不便宜" in claim) and close <= zb_high:
             codes.append("T04")
         if "低于" in claim and close >= zb_high:
             codes.append("T04")
@@ -3334,7 +3537,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     meta, base, ak = rep["meta"], rep["base"], rep["ak"]
     fin, yf = rep["fundamentals"], rep["yf"]
     val, exp, risk = rep["valuation"], rep["expect"], rep["risk"]
-    audits, diff = rep["audit_log"], rep["diff"]
+    audits, diff = list(rep["audit_log"]), rep["diff"]
     tech, zdata = base["technicals"], base["price_zones"]
     ind, vol = tech.get("indicators", {}), tech.get("volatility", {})
     close = tech.get("latest_close")
@@ -3368,10 +3571,11 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         return f'<div class="card {cls}"><h4>{esc(title)}</h4>{body}</div>'
 
     out: list[str] = []
+    _asof_attr = f' data-asof="{esc(str(meta.get("as_of")))}"' if meta.get("as_of") else ""
     out.append("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                f"<title>{esc(str(meta.get('company_name', '')))} 完整投研报告</title>"
-               f"<style>{css}</style></head><body><div class=\"report\">")
+               f"<style>{css}</style></head><body><div class=\"report\"{_asof_attr}>")
 
     out.append('<div class="topbar"><div><span class="tag">个股报告</span><span class="tag">12 章</span>'
                f'<span class="tag">{esc(str(meta.get("data_mode", "")))}</span>'
@@ -3419,51 +3623,74 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         f'<div class="cell"><div class="k">{esc(k)}</div><div class="v">{v}</div></div>'
         for k, v in strip) + "</div></div>")
 
-    # ---- 首屏结构化论点卡（Thesis Card v1）
+    # ---- 全局浮动章节导航栏（打印时自动隐藏）
+    _toc_items = [
+        ("sec-00", "00 结论"), ("sec-01", "01 校验"), ("sec-02", "02 趋势"),
+        ("sec-03", "03 质量"), ("sec-04", "04 预期差"), ("sec-04b", "04b 雷达"),
+        ("sec-05", "05 营运"), ("sec-06", "06 估值"), ("sec-07", "07 业绩"),
+        ("sec-08", "08 技术风险"), ("sec-09", "09 区间"), ("sec-10", "10 观察"),
+        ("sec-11", f'11 审计<span class="toc-badge">{len(audits)}</span>'),
+    ]
+    out.append('<nav class="toc-nav" aria-label="章节导航">'
+               + "".join(f'<a class="toc-link" href="#{tid}">{lbl}</a>' for tid, lbl in _toc_items)
+               + "</nav>")
+
+    # ---- 首屏结构化论点卡（Thesis Card v1 + lint_thesis 硬门禁）
     th = build_thesis(rep)
     if th:
         lin = th["lineage"]
-        out.append('<section class="thesis" id="thesis">'
-                   '<div class="th-head"><span class="pill ok">本报告观点</span>'
-                   f'<span class="cap">THESIS CARD · {esc(str(lin.get("template_version") or "v1"))}'
-                   f'{" · as_of " + esc(str(th["as_of"])) if th.get("as_of") else ""}</span></div>')
-        out.append(f'<h3>{esc(th["claim_text"])}</h3>')
-        out.append('<div class="th-metrics">')
+        th_parts: list[str] = []
+        th_parts.append('<section class="thesis" id="thesis">'
+                        '<div class="th-head"><span class="pill ok">本报告观点</span>'
+                        f'<span class="cap">THESIS CARD · {esc(str(lin.get("template_version") or "v1"))}</span></div>')
+        th_parts.append(f'<h3>{esc(th["claim_text"])}</h3>')
+        th_parts.append('<div class="th-metrics">')
         for m in th["metrics"]:
-            out.append('<details class="th-m"><summary>'
-                       f'<div class="cap">{esc(m["label"])} · {esc(m["period_kind"])}</div>'
-                       f'<div class="big">{esc(m["display"])}</div>'
-                       '<div class="cap">点击看依据 ▾</div></summary>'
-                       '<div class="meta">'
-                       f'期间：{esc(m["period"])}（{esc(m["period_kind"])}）<br>'
-                       f'样本量：{m["n"]}<br>'
-                       f'来源：{esc(m["source"])}<br>'
-                       f'算式 ID：{esc(m["calc_id"])}<br>'
-                       f'事实 ID：{esc(", ".join(m["fact_ids"]) or "—")}'
-                       '</div></details>')
-        out.append('</div>')
+            th_parts.append('<details class="th-m"><summary>'
+                            f'<div class="cap">{esc(m["label"])} · {esc(m["period_kind"])}</div>'
+                            f'<div class="big">{esc(m["display"])}</div>'
+                            '<div class="cap">点击看依据 ▾</div></summary>'
+                            '<div class="meta">'
+                            f'期间：{esc(m["period"])}（{esc(m["period_kind"])}）<br>'
+                            f'样本量：{m["n"]}<br>'
+                            f'来源：{esc(m["source"])}<br>'
+                            f'算式 ID：{esc(m["calc_id"])}<br>'
+                            f'事实 ID：{esc(", ".join(m["fact_ids"]) or "—")}'
+                            '</div></details>')
+        th_parts.append('</div>')
         fdata = th["falsifier"]
         _trig = fdata["status"] == "triggered"
-        out.append('<div class="th-row"><b>会被什么打脸</b>'
-                   f'{esc(fdata["condition_text"])}（距现价 {_sgn(fdata["distance_pct"])}）'
-                   f'<span class="pill {"bad" if _trig else "warn"}">'
-                   f'{"已触发" if _trig else "观察中"}</span></div>')
+        th_parts.append('<div class="th-row"><b>会被什么打脸</b>'
+                        f'{esc(fdata["condition_text"])}（距现价 {_sgn(fdata["distance_pct"])}）'
+                        f'<span class="pill {"bad" if _trig else "warn"}">'
+                        f'{"已触发" if _trig else "观察中"}</span></div>')
         cb = th["consensus_band"]
         if cb:
-            out.append('<div class="th-row"><b>与卖方共识分歧</b>'
-                       f'{cb["n"] or "—"} 家均值 {_f(cb["value"])}'
-                       + (f'（比上沿 +{abs(cb["divergence_vs_upper_pct"]) * 100:.1f}%、'
-                          f'比中位 +{abs(cb["divergence_vs_mid_pct"]) * 100:.1f}%）；'
-                          if cb.get("divergence_vs_upper_pct") is not None
-                          and cb.get("divergence_vs_mid_pct") is not None else '（区间缺失，无法比较）；')
-                       + f'{esc(cb["reason_text"])}；{esc(cb["source"])}</div>')
+            th_parts.append('<div class="th-row"><b>与卖方共识分歧</b>'
+                            f'{cb["n"] or "—"} 家均值 {_f(cb["value"])}'
+                            + (f'（比上沿 {_sgn(cb["divergence_vs_upper_pct"], 1)}、'
+                               f'比中位 {_sgn(cb["divergence_vs_mid_pct"], 1)}）；'
+                               if cb.get("divergence_vs_upper_pct") is not None
+                               and cb.get("divergence_vs_mid_pct") is not None else '（区间缺失，无法比较）；')
+                            + f'{esc(cb["reason_text"])}；{esc(cb["source"])}</div>')
         nc = th["next_check"]
-        out.append('<div class="th-row"><b>下次检查</b>'
-                   f'{esc(nc["event"])} · {esc(nc["window"])}（{esc(nc["rule"])}）</div>')
-        out.append('</section>')
+        th_parts.append('<div class="th-row"><b>下次检查</b>'
+                        f'{esc(nc["event"])} · {esc(nc["window"])}（{esc(nc["rule"])}）</div>')
+        th_parts.append('</section>')
+        th_html = "".join(th_parts)
+        lint_codes = lint_thesis(th, rep, th_html)
+        if not lint_codes:
+            out.append(th_html)
+        else:
+            audits.append({
+                "code": f"A{len(audits) + 1:02d}",
+                "title": "论点卡门禁拦截",
+                "detail": f"Thesis Card 未通过校验（{', '.join(lint_codes)}），已自动隐藏首屏论点卡",
+                "severity": "medium",
+            })
 
     # ---- 00 核心结论
-    out.append('<h2><span class="n">00</span>核心结论 · Primary Thesis</h2>')
+    out.append('<h2 id="sec-00"><span class="n">00</span>核心结论 · Primary Thesis</h2>')
     out.append('<div class="grid2">')
     src = "LLM 定性归因（仅文字，数字由 Python 锁定）" if nar.get("llm_used") else "确定性规则生成"
     out.append(card("一句话结论", f'<p>{esc(str(nar.get("thesis", "")))}</p>'
@@ -3481,7 +3708,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append("</div>")
 
     # ---- 01 数据边界与双源校验
-    out.append('<h2><span class="n">01</span>数据边界校准与双源交叉校验 · Data Integrity</h2>')
+    out.append('<h2 id="sec-01"><span class="n">01</span>数据边界校准与双源交叉校验 · Data Integrity</h2>')
     out.append('<div class="grid2">')
     out.append(card("行情数据基准", "".join([
         kv("数据源", esc(str(prov.get("quote", "—"))).split(" · ")[0]),
@@ -3550,54 +3777,80 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         kv("Run ID", esc(str(evidence.get("run_id", "—")))),
     ]) + '<p class="note">缓存 TTL 6 小时并已版本化；如需最新数据请使用 --no-cache 或在 Web 端点击「强制刷新」。</p></div>')
 
-    # 证据抽屉：默认折叠、打印隐藏；只嵌 evidence JSON，不内联原始行情/研报。
+    # 证据抽屉：默认折叠、打印隐藏；交互式筛选 + 搜索 + 一键复制 JSON。
     facts_ev = evidence.get("facts", []) or []
     calcs_ev = evidence.get("calculations", []) or []
     claims_ev = evidence.get("claims", []) or []
     if facts_ev or calcs_ev or claims_ev:
+        ev_json_safe = json.dumps({
+            "run_id": evidence.get("run_id"),
+            "raw_snapshot_hash": evidence.get("raw_snapshot_hash"),
+            "facts": facts_ev,
+            "calculations": calcs_ev,
+            "claims": claims_ev,
+        }, ensure_ascii=False, allow_nan=False).replace("</", "<\\/")
         drawer = ['<details class="evidence"><summary>展开证据链抽屉 · '
                   f'{len(facts_ev)} 事实 / {len(calcs_ev)} 计算 / {len(claims_ev)} 声明</summary>'
                   '<div class="evidence-body">']
-        drawer.append('<p class="note">点击展开可核对每个数字的来源字段、期间与派生公式。'
-                      '本抽屉离线可用，不含原始行情/研报全文；打印时自动隐藏。</p>')
+        drawer.append('<p class="note">支持按类型筛选与关键词检索，核对每个数字的来源字段、期间与派生公式；打印时自动隐藏。</p>')
+        drawer.append('<div class="ev-toolbar">'
+                      '<div class="ev-tabs">'
+                      f'<button type="button" class="ev-tab on" data-ev-tab="all">全部 ({len(facts_ev) + len(calcs_ev) + len(claims_ev)})</button>'
+                      f'<button type="button" class="ev-tab" data-ev-tab="fact">Fact ({len(facts_ev)})</button>'
+                      f'<button type="button" class="ev-tab" data-ev-tab="calc">Calculation ({len(calcs_ev)})</button>'
+                      f'<button type="button" class="ev-tab" data-ev-tab="claim">Claim ({len(claims_ev)})</button>'
+                      '</div>'
+                      '<input type="search" class="ev-search" placeholder="搜索 ID / 指标 / 公式 / 字段…">'
+                      '<button type="button" class="ev-copy">复制证据 JSON</button>'
+                      '</div>')
+        drawer.append(f'<script type="application/json">{ev_json_safe}</script>')
         # Facts
-        drawer.append('<h4 style="margin:10px 0 6px">事实 Fact（原始口径）</h4>'
+        drawer.append('<div class="ev-sec" data-ev-sec="fact">'
+                      '<h4 style="margin:10px 0 6px">事实 Fact（原始口径）</h4>'
                       '<table><thead><tr><th>fact_id</th><th>指标</th><th>值</th>'
                       '<th>单位</th><th>期间</th><th>来源字段</th></tr></thead><tbody>')
         for f in facts_ev[:40]:
+            f_txt = f'{f.get("fact_id", "")} {f.get("metric", "")} {f.get("period", "")} {f.get("source_field", "")}'
             drawer.append(
-                f'<tr><td class="ev-v">{esc(str(f.get("fact_id", "")))}</td>'
+                f'<tr class="ev-row" data-ev-kind="fact" data-ev-text="{esc(f_txt)}">'
+                f'<td class="ev-v">{esc(str(f.get("fact_id", "")))}</td>'
                 f'<td>{esc(str(f.get("metric", "")))}</td>'
                 f'<td class="num">{_f(f.get("value"))}</td>'
                 f'<td>{esc(str(f.get("unit", "")))}</td>'
                 f'<td>{esc(str(f.get("period", "")))}</td>'
                 f'<td class="ev-v">{esc(str(f.get("source_field", "")))}</td></tr>')
-        drawer.append('</tbody></table>')
+        drawer.append('</tbody></table></div>')
         # Calculations
-        drawer.append('<h4 style="margin:14px 0 6px">派生计算 Calculation（公式与输入）</h4>'
+        drawer.append('<div class="ev-sec" data-ev-sec="calc">'
+                      '<h4 style="margin:14px 0 6px">派生计算 Calculation（公式与输入）</h4>'
                       '<table><thead><tr><th>calculation_id</th><th>指标</th><th>值</th>'
                       '<th>公式</th><th>输入 fact_id</th></tr></thead><tbody>')
         for c in calcs_ev:
             inputs = c.get("inputs") or []
             inputs_text = "、".join(str(i) for i in inputs) if inputs else "—"
+            c_txt = f'{c.get("calculation_id", "")} {c.get("metric", "")} {c.get("formula") or c.get("function") or ""} {inputs_text}'
             drawer.append(
-                f'<tr><td class="ev-v">{esc(str(c.get("calculation_id", "")))}</td>'
+                f'<tr class="ev-row" data-ev-kind="calc" data-ev-text="{esc(c_txt)}">'
+                f'<td class="ev-v">{esc(str(c.get("calculation_id", "")))}</td>'
                 f'<td>{esc(str(c.get("metric", "")))}</td>'
                 f'<td class="num">{_f(c.get("value"), 4)}</td>'
                 f'<td>{esc(str(c.get("formula") or c.get("function") or "—"))}</td>'
                 f'<td class="ev-v">{esc(inputs_text)}</td></tr>')
-        drawer.append('</tbody></table>')
+        drawer.append('</tbody></table></div>')
         # Claims
-        drawer.append('<h4 style="margin:14px 0 6px">文字声明 Claim（校验状态）</h4>'
+        drawer.append('<div class="ev-sec" data-ev-sec="claim">'
+                      '<h4 style="margin:14px 0 6px">文字声明 Claim（校验状态）</h4>'
                       '<table><thead><tr><th>claim_id</th><th>状态</th><th>说明</th></tr></thead><tbody>')
         for c in claims_ev:
             status = str(c.get("verification_status") or "—")
             pill_cls = "ok" if status == "verified" else "bad"
+            cl_txt = f'{c.get("claim_id", "")} {status} {c.get("reason") or ""}'
             drawer.append(
-                f'<tr><td class="ev-v">{esc(str(c.get("claim_id", "")))}</td>'
+                f'<tr class="ev-row" data-ev-kind="claim" data-ev-text="{esc(cl_txt)}">'
+                f'<td class="ev-v">{esc(str(c.get("claim_id", "")))}</td>'
                 f'<td><span class="pill {pill_cls}">{esc(status)}</span></td>'
                 f'<td>{esc(str(c.get("reason") or "—"))}</td></tr>')
-        drawer.append('</tbody></table></div></details>')
+        drawer.append('</tbody></table></div></div></details>')
         out.append("".join(drawer))
 
     basis = ttm.get("field_basis", {}) or {}
@@ -3615,7 +3868,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                         '<p class="note">滚动条件不足时整表明确标为年度口径；滚动中单个字段缺组件则保持缺失，不回退年度值。</p>'))
 
     # ---- 02 业务结构与五年趋势
-    out.append('<h2><span class="n">02</span>业务结构与五年增长轨迹 · Business Mix</h2>')
+    out.append('<h2 id="sec-02"><span class="n">02</span>业务结构与五年增长轨迹 · Business Mix</h2>')
     trend_rows = []
     for p in sorted(ak.get("annual", {}), reverse=False)[-5:]:
         body = ak["annual"][p]
@@ -3659,7 +3912,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     ]), "warn"))
 
     # ---- 03 财务质量
-    out.append('<h2><span class="n">03</span>财务质量透视（TTM 口径） · Earnings Quality</h2>')
+    out.append('<h2 id="sec-03"><span class="n">03</span>财务质量透视（TTM 口径） · Earnings Quality</h2>')
     out.append('<div class="grid4">')
     for label, value, sub in [
         ("毛利率", _pct(inc.get("gross_margin")), "盈利护城河"),
@@ -3707,7 +3960,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
                     '报告正文一律采用自算值，保证可追溯。</p>'))
 
     # ---- 04 预期缺口
-    out.append('<h2><span class="n">04</span>一致预期与已披露业绩的背离 · Expectation Gap</h2>')
+    out.append('<h2 id="sec-04"><span class="n">04</span>一致预期与已披露业绩的背离 · Expectation Gap</h2>')
     out.append('<div class="grid4">')
     for label, value, sub in [
         (f"{fy0_label} 一致预期净利", _yi(exp.get("fy26_net")), f'{_f(exp.get("shares_m"), 1)} 百万股折算'),
@@ -3751,7 +4004,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     rev = rep.get("revision") or {}
     if rev.get("available"):
         sev = rev.get("severity") or "info"
-        out.append('<h3 style="margin-top:22px">04b 预期修正雷达 · Revision Radar</h3>')
+        out.append('<h3 id="sec-04b" style="margin-top:22px">04b 预期修正雷达 · Revision Radar</h3>')
         out.append('<p class="note">把带日期的券商研报还原成时间序列，与研报日股价对齐，'
                    '观察「卖方何时改口、市场当时如何反应」。阈值 ±3%，仅为观察性描述，不含买卖建议。'
                    '首尾切片各需 ≥2 家机构，否则不发布「一致预期修正」百分比。</p>')
@@ -3813,7 +4066,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
 
     # ---- 05 营运资本
     invdays = eff.get("inventory_days")
-    out.append('<h2><span class="n">05</span>营运资本与现金流风险（TTM） · Working Capital</h2>')
+    out.append('<h2 id="sec-05"><span class="n">05</span>营运资本与现金流风险（TTM） · Working Capital</h2>')
     _inv_level = str(eff.get("inventory_level") or "unknown")
     inv_cls = {"danger": "danger", "warn": "warn", "normal": "", "unknown": ""}[_inv_level]
     inv_color = {"danger": "var(--red)", "warn": "var(--gold)",
@@ -3822,8 +4075,9 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     inv_width = (min(100, max(0, (eff.get("inventory_days_pct") or 0) * 100))
                  if eff.get("inventory_days_pct") is not None else 0)
     inv_sub = (f'处自身 {eff.get("inventory_hist_n")} 年年报 {eff["inventory_days_pct"] * 100:.1f} 分位 · '
-               f'同比 {_pct(eff.get("inventory_days_yoy"), 1)}'
-               if eff.get("inventory_days_pct") is not None else "历史样本不足，无法判位")
+               f'较上年报 {_sgn(eff.get("inventory_days_yoy"), 1)}'
+               if eff.get("inventory_days_pct") is not None else
+               f'历史年报 {eff.get("inventory_hist_n") or 0} 期（<5 期），样本不足暂不判位')
     out.append('<div class="grid4">')
     out.append(f'<div class="card {inv_cls}"><div class="cap">存货周转天数（TTM）</div>'
                f'<div class="big">{_f(invdays, 1)} 天</div>'
@@ -3859,9 +4113,10 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
             + (f'；近 5 年 {_f(eff.get("inventory_trend5_from"), 1)} → '
                f'{_f(eff.get("inventory_trend5_to"), 1)} 天'
                if eff.get("inventory_trend5_from") is not None else "")
-            + "；长周期存货常见于基酒/地产/造船，需结合构成判断，不等同于滞销"
+            + ("；长周期存货常见于基酒/地产/造船，需结合构成判断，不等同于滞销"
+               if invdays is not None and invdays > 365 else "")
         ) if eff.get("inventory_days_pct") is not None else
-           "历史样本不足，无法用自身分位判断"),
+           f'历史年报 {eff.get("inventory_hist_n") or 0} 期（<5 期），样本不足暂不判位'),
         kv("存货同比变化", _pct(_safe_div(
             (bal["inventory"] - ttm["fy"]["inventory"])
             if bal.get("inventory") is not None and ttm.get("fy", {}).get("inventory") is not None else None,
@@ -3870,7 +4125,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append("</div>")
 
     # ---- 06 估值与券商共识
-    out.append(f'<h2><span class="n">06</span>估值矩阵、'
+    out.append(f'<h2 id="sec-06"><span class="n">06</span>估值矩阵、'
                f'{"券商共识" if is_cn else "汇率敏感性与券商共识"} · Valuation</h2>')
     sector_text = f'{info.get("sector") or ""} {info.get("industry") or ""}'.lower()
     ttm_net_here = _num(inc.get("net_income"))
@@ -3907,6 +4162,33 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append('<div class="chart">' + _svg_pe_compare(val["matrix"]) +
                '<p class="cap">来源：AkShare TTM 自算 + yfinance earnings_estimate · '
                '口径：各行独立，PE 仅作横向比较。</p></div>')
+    if not as_of_mode and close and close > 0:
+        _base_row = (val["matrix"][1] if len(val.get("matrix", [])) > 1 and _num(val["matrix"][1].get("eps_trading"))
+                     and _num(val["matrix"][1].get("eps_trading")) > 0 else
+                     (val["matrix"][0] if val.get("matrix") else {}))
+        _b_eps = _num(_base_row.get("eps_trading"))
+        _b_pe = _num(_base_row.get("pe"))
+        _b_lbl = str(_base_row.get("label") or "基准")
+        if _b_eps and _b_eps > 0 and _b_pe and _b_pe > 0:
+            _deltas = [-0.20, -0.10, 0.0, 0.10, 0.20]
+            _pe_hdr = "".join(f'<th>{"基准" if d == 0 else f"{d*100:+.0f}%"}<br><span class="cap">{_b_pe*(1+d):.1f}×</span></th>' for d in _deltas)
+            _s_rows = []
+            for de in _deltas:
+                _eps_i = _b_eps * (1 + de)
+                _cells = [f'<th>{"基准" if de == 0 else f"{de*100:+.0f}%"}<br><span class="cap">{_eps_i:.3f}</span></th>']
+                for dp in _deltas:
+                    _pe_i = _b_pe * (1 + dp)
+                    _px = _eps_i * _pe_i
+                    _chg = (_px / close - 1.0) * 100.0
+                    _bcls = " sens-base" if (de == 0 and dp == 0) else ""
+                    _ccls = "up" if _chg > 0 else "down" if _chg < 0 else ""
+                    _cells.append(f'<td class="num{_bcls}">{_px:.2f}<span class="sens-sub {_ccls}">{_chg:+.1f}%</span></td>')
+                _s_rows.append("<tr>" + "".join(_cells) + "</tr>")
+            out.append(card(f"估值敏感性推演矩阵（{_b_lbl} EPS × PE 倍数）",
+                            f'<p class="cap">行=EPS 假设变动（基准 {_b_eps:.3f} {ccy}），列=PE 倍数变动（基准 {_b_pe:.1f}×）；'
+                            f'格内为隐含股价及相对现价 {_f(close)} {ccy} 偏离度。纯数学敏感性推演，非目标价预测。</p>'
+                            f'<table class="sens-tbl"><thead><tr><th>EPS \\ PE</th>{_pe_hdr}</tr></thead>'
+                            f'<tbody>{"".join(_s_rows)}</tbody></table>'))
     out.append('<div class="grid2">')
     sens_rows = "".join(
         f'<tr><td>{esc(s["delta"])}</td><td class="num">{_f(s["fx"], 4)}</td>'
@@ -3984,7 +4266,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         out.append('<div class="card warn"><p>券商级盈利预测本轮未采集到，见第 11 章审计。</p></div>')
 
     # ---- 07 中期业绩
-    out.append(f'<h2><span class="n">07</span>最新业绩快照（{period_name}） · Interim Results</h2>')
+    out.append(f'<h2 id="sec-07"><span class="n">07</span>最新业绩快照（{period_name}） · Interim Results</h2>')
     out.append(f'<div class="card"><p class="cap">来源：东方财富{mkt_name}财报（经 AkShare）· 口径：{period_name}，'
                '金额单位百万元。该期数据已用于第 03/05 章的 TTM 滚动，此章展示其绝对值供对照。</p></div>')
     if interim:
@@ -4009,10 +4291,11 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
         out.append(f'<div class="card warn"><p>{period_name}业绩本轮未采集到，见第 11 章审计。</p></div>')
 
     # ---- 08 技术面与市场风险
-    out.append('<h2><span class="n">08</span>价格复盘、均线排列与市场风险面板 · Technicals &amp; Risk</h2>')
-    out.append('<div class="chart">' + _svg_price_volume(tech.get("recent_10_series", [])) +
-               '<p class="cap">来源：AkShare / yfinance 前复权日线 · 近 10 个交易日，'
-               '折线为收盘价、柱为成交量，涨红跌绿（中国习惯）。</p></div>')
+    out.append('<h2 id="sec-08"><span class="n">08</span>价格复盘、均线排列与市场风险面板 · Technicals &amp; Risk</h2>')
+    _pv_series = tech.get("recent_120_series") or tech.get("recent_10_series", [])
+    out.append('<div class="chart">' + _svg_price_volume(_pv_series) +
+               f'<p class="cap">来源：AkShare / yfinance 前复权日线 · 近 {len(_pv_series)} 个交易日，'
+               '折线为收盘价、橙虚线为 SMA20、柱为成交量，涨红跌绿（中国习惯）。</p></div>')
     out.append('<div class="grid2">')
     ma_rows = []
     for label, key in [("SMA5（超短均线）", "sma5"), ("SMA10（短线）", "sma10"),
@@ -4051,7 +4334,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append("</div>")
 
     # ---- 09 参考区间
-    out.append('<h2><span class="n">09</span>参考区间推导与三档收敛地图 · Price Zones</h2>')
+    out.append('<h2 id="sec-09"><span class="n">09</span>参考区间推导与三档收敛地图 · Price Zones</h2>')
     out.append('<div class="card"><p>方法论声明：以下区间为技术锚点、估值锚点与波动标尺的确定性推导结果，'
                '属研究性分析而非投资指令；不给出仓位建议。波动标尺：20 日年化波动 '
                f'{_f(vol.get("annualized_20d_pct"))}%，20 日 1σ 约 ±{_f(vol.get("one_sigma_20d_pct"))}%。</p></div>')
@@ -4090,16 +4373,19 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append("</div>")
 
     # ---- 10 观察清单
-    out.append('<h2><span class="n">10</span>跟踪观察清单：按优先级排序的观察项 · Watch List</h2>')
+    out.append('<h2 id="sec-10"><span class="n">10</span>跟踪观察清单：按优先级排序的观察项 · Watch List</h2>')
     out.append(card("定性观察说明", f'<p>{esc(str(nar.get("triggers", "")))}</p>'
                     f'<p class="note">本清单为研究观察项，不含任何买卖或仓位指令。</p>', "accent"))
     fy = val["matrix"][1] if len(val["matrix"]) > 1 else {}
+    _inv_lvl_txt = {
+        "normal": "未恶化", "warn": "偏高警戒", "danger": "显著恶化", "unknown": "样本不足"
+    }.get(_inv_level, "样本不足")
     watch_inv = (
         f'TTM 周转 {_f(invdays, 1)} 天，处自身 {eff.get("inventory_hist_n")} 年年报 '
-        f'{eff["inventory_days_pct"] * 100:.1f} 分位，同比 {_pct(eff.get("inventory_days_yoy"), 1)}，未恶化；'
-        '继续观察基酒/行业库存与合同负债'
+        f'{eff["inventory_days_pct"] * 100:.1f} 分位，较上年报 {_sgn(eff.get("inventory_days_yoy"), 1)}（{_inv_lvl_txt}）；'
+        '继续观察存货构成、周转趋势与下游去化节奏'
         if eff.get("inventory_days_pct") is not None else
-        f'TTM 周转 {_f(invdays, 1)} 天，历史样本不足，无法判位'
+        f'TTM 周转 {_f(invdays, 1)} 天，历史年报不足 5 期，样本不足暂不判位'
     )
     watch = [
         ("优先级 1（极高）", f"{next_label.replace('隐含', '')}利润兑现度",
@@ -4117,7 +4403,7 @@ def render_full_html(rep: dict[str, Any], theme: str = "dark") -> str:
     out.append("</div>")
 
     # ---- 11 审计
-    out.append('<h2><span class="n">11</span>审计备忘：缺失、受限与不可用维度 · Audit Log</h2>')
+    out.append('<h2 id="sec-11"><span class="n">11</span>审计备忘：缺失、受限与不可用维度 · Audit Log</h2>')
     out.append(f'<p class="cap">共 {len(audits)} 项审计记录，随报告强制注入并独立渲染。</p>')
     for a in audits:
         sev = str(a.get("severity", "info"))
@@ -4231,7 +4517,7 @@ def self_test() -> None:
                   f"Beta {_f(risk['beta'])}")
 
     # SVG 三图
-    for marker in ["近10日量价双轴图", "五年收入净利与毛利率趋势图", "多口径PE对比图"]:
+    for marker in ["日量价双轴图", "五年收入净利与毛利率趋势图", "多口径PE对比图"]:
         assert marker in htm, marker
     # 毛利率右轴必须按数据自适应，不能写死 30%~85%（宁德时代约 24% 会被压到轴底）
     probe = [{"period": str(y), "revenue": 1000.0 + i, "net_income": 100.0,
@@ -4387,17 +4673,18 @@ def self_test() -> None:
     assert rev.get("available"), rev.get("reason")
     assert len(rev.get("snapshots") or []) >= 2
     assert all(s.get("price") is not None for s in rev["snapshots"]), "研报日未对齐到收盘价"
-    # 样本量护栏：末切片只有 1 家券商时，不得发布「一致预期修正」百分比；
-    # 但原始方向仍可用于象限判定（下修 + 股价下行 → 同步下修）。
+    # 样本量护栏：末切片只有 1 家券商时，不得发布「一致预期修正」百分比，象限结论亦同步降级。
     assert rev["eps_sample_ok"] is False and rev["eps_sample_last"] == 1
     assert rev["eps_change"] is None and rev["target_change"] is None
     assert "单家" in rev["eps_sample_note"] or "不足 2 家" in rev["eps_sample_note"]
-    assert rev["signal"] == "预期与价格同步下修", rev["signal"]
+    assert rev["signal"] == "样本不足（暂不定象限）", rev["signal"]
     assert "预期修正雷达" in htm and "一致预期与股价演化雷达图" in htm
-    # 四象限必须对称：同向/反向都不能被误判为同一结论。
+    # 四象限必须对称（首尾各 ≥2 家机构）：同向/反向都不能被误判为同一结论。
     def radar_case(px_first: float, px_last: float, eps_last: float) -> str:
         case = {"forecasts": [
             {"date": "2026-01-01", "fy": "2026", "broker": "B1",
+             "eps": 1.0, "rating": "中性", "target": None},
+            {"date": "2026-01-01", "fy": "2026", "broker": "B2",
              "eps": 1.0, "rating": "中性", "target": None},
             {"date": "2026-06-01", "fy": "2026", "broker": "B1",
              "eps": eps_last, "rating": "买入", "target": None},
@@ -4412,6 +4699,7 @@ def self_test() -> None:
     assert radar_case(100, 150, 1.5) == "预期与价格同步上修"
     assert radar_case(150, 100, 1.5) == "预期上修但价格下行"
     assert radar_case(100, 150, 0.8) == "预期下修但价格上行"
+    assert radar_case(150, 100, 0.8) == "预期与价格同步下修"
     assert analyze_revision_radar({"forecasts": []}, [], AuditContext())["available"] is False
     # 同样的护栏测试：首尾各 2 家时必须发布百分比，且方向正确。
     enough = {"forecasts": [
@@ -4425,8 +4713,9 @@ def self_test() -> None:
     assert enough_rev["eps_sample_ok"] and enough_rev["target_sample_ok"]
     assert enough_rev["eps_change"] is not None and enough_rev["eps_change"] < 0
     assert enough_rev["target_change"] is not None and enough_rev["target_change"] < 0
-    checks.append(f"预期修正雷达: {rev['window_days']} 天窗口，末切片 n=1 触发样本护栏（不发百分比）；"
-                  f"股价 {rev['price_change']:+.1%} → {rev['signal']}，四象限判定正确")
+    assert enough_rev["signal"] == "预期与价格同步下修"
+    checks.append(f"预期修正雷达: {rev['window_days']} 天窗口，末切片 n=1 触发样本护栏（不发百分比且降级象限）；"
+                  f"n≥2 四象限判定全部正确")
 
     # C 全套：证据链信任修复 —— claim 语义、inputs 精确、审计注入时机。
     ev2 = rep.get("evidence", {})
@@ -4454,14 +4743,63 @@ def self_test() -> None:
     assert dps_vals and any(abs(v - 1.72) < 0.2 for v in dps_vals), "09992 DPS 未采集"
     checks.append(f"交互与股息: 证据抽屉默认折叠/打印隐藏，券商 DPS 观察卡可读（{len(dps_vals)} 条）")
 
-    # as_of 诚实降级：banner + 隐藏估值结论
+    # as_of 诚实降级：banner + 隐藏估值结论 + 隐藏首屏论点卡 + AS-OF 静态徽章
     if fixture:
         asof_rep2 = build_full_report("09992", inject=fixture, as_of="2026-01-01")
         asof_html = render_full_html(asof_rep2)
         assert "未使用真实公告披露日" in asof_html
         assert "估值结论已隐藏" in asof_html
+        assert 'id="thesis"' not in asof_html, "as_of 模式不应渲染首屏论点卡"
+        assert 'data-asof="2026-01-01"' in asof_html
         assert any("披露日不可得" in a.get("title", "") for a in asof_rep2["audit_log"])
-        checks.append("as_of 降级: 披露日缺口显式告警、顶部 banner、估值结论隐藏")
+        checks.append("as_of 降级: 披露日缺口显式告警、顶部 banner、估值结论与论点卡同步隐藏")
+
+    # Thesis Card 硬门禁 + 动态检查窗口 + 存货通用文案 + 克制 HUD
+    th_ok = build_thesis(rep)
+    assert th_ok is not None
+    assert lint_thesis(th_ok, rep, htm) == [], f"合法报告论点卡未通过 lint: {lint_thesis(th_ok, rep, htm)}"
+    assert 'id="thesis"' in htm
+    assert th_ok["next_check"]["source"] == "exchange_calendar"
+    # 动态检查窗口覆盖 A/H 多期别及非 12 月财年兜底（绝非硬编码）
+    assert _derive_next_check({"meta": {"market": "cn"}, "fundamentals": {"period": "2024-12-31", "stock_period": "2025-03-31"}})["event"] == "2025 年中报披露窗口"
+    assert _derive_next_check({"meta": {"market": "cn"}, "fundamentals": {"period": "2024-12-31", "stock_period": "2025-09-30"}})["event"] == "FY2025 年报披露窗口"
+    assert _derive_next_check({"meta": {"market": "hk"}, "fundamentals": {"period": "2025-12-31", "stock_period": "2025-12-31"}})["event"] == "2026 年中报披露窗口"
+    assert _derive_next_check({"meta": {"market": "hk"}, "fundamentals": {"period": "2025-03-31", "stock_period": "2025-09-30"}})["source"] == "fiscal_calendar_fallback"
+    # 故意篡改证据链（清掉 calculations）触发 T01 硬门禁：应隐藏论点卡并写入审计
+    import copy as _copy
+    bad_rep = _copy.deepcopy(rep)
+    bad_rep["evidence"]["calculations"] = []
+    assert build_thesis(bad_rep) is None
+    # 故意制造 T02（打脸阈值 == 现价）触发硬门禁拦截
+    bad_rep2 = _copy.deepcopy(rep)
+    bad_rep2["valuation"]["target_low"] = bad_rep2["base"]["technicals"]["latest_close"]
+    bad_html2 = render_full_html(bad_rep2)
+    assert 'id="thesis"' not in bad_html2, "T02 失败未拦截论点卡"
+    assert "论点卡门禁拦截" in bad_html2 and "T02" in bad_html2
+    # 存货少样本（<5 期）必须退化为 unknown，且通用报告不得出现茅台专属文案
+    short_ttm = {
+        "ttm": {"revenue": 1000, "cogs": 400, "inventory": 200, "net_income": 200, "equity": 1000},
+        "fy": {"inventory": 180},
+        "_annual": {
+            "2023-12-31": {"inventory": 150, "cogs": 350},
+            "2024-12-31": {"inventory": 180, "cogs": 400},
+        },
+        "fy_period": "2024-12-31", "stock_period": "2025-06-30", "method": "ttm",
+    }
+    short_fund = analyze_fundamentals(short_ttm, {}, AuditContext())
+    assert short_fund["efficiency"]["inventory_level"] == "unknown"
+    assert short_fund["efficiency"]["inventory_threshold_source"] == "insufficient_history"
+    assert short_fund["efficiency"]["inventory_days_pct"] is None
+    assert "基酒/行业" not in htm, "通用模板不应包含行业硬编码词"
+    # HUD 静态克制：无扫描光束、无假实时 LIVE 徽章
+    assert "ic-scan" not in htm and "LIVE · PRICE FEED" not in htm and "ic-badge" in htm
+    checks.append("论点卡门禁与克制 HUD: lint 硬拦截生效、动态窗口、存货少样本退化、静态快照徽章就绪")
+
+    # 新增：浮动目录导航、交互式证据检查器、估值敏感性矩阵、120 日量价与图表数据表
+    for marker in ['class="toc-nav"', 'class="ev-toolbar"', 'class="sens-tbl"', 'class="chart-data"', 'sens-base']:
+        assert marker in htm, f"缺少增强组件: {marker}"
+    assert len(rep["base"]["technicals"].get("recent_120_series") or []) >= 60, "recent_120_series 未输出"
+    checks.append("交互与深度增强: 浮动目录、证据筛选复制、估值敏感性矩阵、120日量价图与数据表就绪")
 
     for c in checks:
         print(f"PASS  {c}")
