@@ -147,3 +147,12 @@ python3 web_app.py                            # 默认 127.0.0.1:8765
 - [数据源与计算口径](docs/DATA_SOURCES.md) — 双源校验、TTM 滚动、字段映射、缺失边界
 - [Docker 部署与运维](docs/DOCKER.md) — 构建 / 启停 / 日志 / 缓存 / 端口 / 环境变量
 - [常见问题](docs/FAQ.md) — 限流、指标缺失、缓存、打印等排障
+
+---
+
+## 关于作者
+
+- **B站**：[深圳砖工](https://space.bilibili.com/1064646720)
+- **知乎**：[深圳砖工](https://www.zhihu.com/people/szbrickworker)
+- **微信公众号**：深圳砖工（`sz_brickwork`）
+- **GitHub**：[Brick Worker](https://github.com/linhong-cn)
