@@ -73,7 +73,7 @@ Web 主页顶部有「**自动识别 / 港股 / A股**」三个分段按钮，�
 | A股 | `比亚迪`、`贵州茅台` | 强制按沪深京别名表解析（CNY） |
 | 任意 | `Tencent`、`Kweichow Moutai` | 英文名经 yfinance 兜底（自动/A 股优先） |
 
-输入里的「港股」「A股」后缀优先级高于页面按钮。A 股/自动模式下还会显示「行情源」按钮：`自动`（新浪→东财→yfinance）、`新浪`、`东财`、`yfinance`；强制源失败不会静默换源。财报三表始终走 AkShare 东财，不随行情源切换。命令行用 `--ticker 600519` 即可，代码位数自动判市场；需要强制时用 `--market cn|hk|auto`（默认 auto）、`--quote-source auto|sina|em|yfinance`。Ollama 默认模型为 `qwen3.8:27b`，可用 `OLLAMA_MODEL` 覆盖。
+输入里的「港股」「A股」后缀优先级高于页面按钮。A 股/自动模式下还会显示「行情源」按钮：`自动`（新浪→东财→yfinance）、`新浪`、`东财`、`yfinance`；强制源失败不会静默换源。财报三表始终走 AkShare 东财，不随行情源切换。命令行用 `--ticker 600519` 即可，代码位数自动判市场；需要强制时用 `--market cn|hk|auto`（默认 auto）、`--quote-source auto|sina|em|yfinance`。Ollama 默认模型为 `qwen4-35b-a3b-dealign-q8`，可用 `OLLAMA_MODEL` 覆盖。
 
 **A 股口径**：TTM 用最新年度 − 上年同期 Q3 + 本期 Q3（无 Q3 则退 H1）；财报与交易同为 CNY，不做汇率折算，也不提供汇率敏感性表。报告标题标注「A股 · CNY」，估值矩阵列头改为 CNY EPS。
 

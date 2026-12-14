@@ -1492,7 +1492,7 @@ def analyze_market_risk(
 # ---------------------------------------------------------------- 4. LLM 归因
 
 LLM_DEFAULTS: dict[str, Any] = {
-    "enabled": False, "backend": "ollama", "model": "qwen3.8:27b",
+    "enabled": False, "backend": "ollama", "model": "qwen4-35b-a3b-dealign-q8",
     "base_url": "", "api_key": "", "timeout": 60,
 }
 
@@ -1511,7 +1511,7 @@ def resolve_llm_config(args: Any) -> dict[str, Any]:
         default_base, default_model = "https://api.deepseek.com/v1", "deepseek-chat"
     elif is_ollama:
         default_base = os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
-        default_model = os.environ.get("OLLAMA_MODEL") or "qwen3.8:27b"
+        default_model = os.environ.get("OLLAMA_MODEL") or "qwen4-35b-a3b-dealign-q8"
     else:
         default_base = os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
         default_model = os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"

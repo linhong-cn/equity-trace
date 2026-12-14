@@ -588,7 +588,7 @@ body.dark .meta b{color:#e5e7eb;}
   </div>
   <div class="llm-box" id="llmBox">
     <div><label>后端</label><select id="backend"><option value="ollama">Ollama（本地）</option><option value="deepseek">DeepSeek（API）</option><option value="openai">OpenAI 兼容</option><option value="auto">自动</option></select></div>
-    <div><label>模型</label><input id="model" placeholder="qwen3.8:27b（Ollama 默认）"></div>
+    <div><label>模型</label><input id="model" placeholder="qwen4-35b-a3b-dealign-q8（Ollama 默认）"></div>
     <div><label>自定义端点（可选）</label><input id="baseurl" placeholder="http://127.0.0.1:11434"></div>
     <div id="apiKeyWrap" class="hidden"><label>API Key（仅本地使用）</label><input id="apikey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-... 或留空用服务端环境变量"></div>
   </div>
@@ -607,7 +607,7 @@ body.dark .meta b{color:#e5e7eb;}
     <div>A 股/自动模式下可选「行情源」：自动（新浪→东财→yfinance）、新浪、东财、yfinance；强制源失败会在审计中标注，不静默换源。</div>
     <div>财报仍以 AkShare 东财三表为准，不随行情源切换。</div>
     <div>真实模式首次生成约 10–30 秒（命中缓存约 1 秒），进度条由服务端阶段回调驱动。</div>
-    <div>LLM 归因仅写文字、不产出数字；Ollama 默认模型 qwen3.8:27b（可用环境变量 OLLAMA_MODEL 覆盖）。</div>
+    <div>LLM 归因仅写文字、不产出数字；Ollama 默认模型 qwen4-35b-a3b-dealign-q8（可用环境变量 OLLAMA_MODEL 覆盖）。</div>
     <div>DeepSeek/OpenAI 兼容后端可直接在页面填 API Key，仅随本次请求发往本地服务内存，不写入报告/缓存/浏览器存储；DeepSeek 服务端已配置默认 Key，页面可留空，鉴权失败请检查本地 .env。OpenAI 留空时用环境变量 OPENAI_API_KEY。</div>
   </div>
 </div>
@@ -752,7 +752,7 @@ document.querySelectorAll('.chip').forEach(c => c.onclick = () => {
   $('company').focus();
 });
 const BACKEND_HINT = {
-  ollama: { model: 'qwen3.8:27b（Ollama 默认）', base: 'http://127.0.0.1:11434', key: false, keyHolder: '无需填写' },
+  ollama: { model: 'qwen4-35b-a3b-dealign-q8（Ollama 默认）', base: 'http://127.0.0.1:11434', key: false, keyHolder: '无需填写' },
   deepseek: { model: 'deepseek-chat（默认）', base: 'https://api.deepseek.com/v1', key: true, keyHolder: '留空用服务端默认 Key（失败请检查 .env）' },
   openai: { model: 'gpt-4o-mini（默认）', base: 'https://api.openai.com/v1', key: true, keyHolder: 'sk-...（或留空用环境变量）' },
   auto: { model: '留空按后端默认', base: '留空按后端默认', key: true, keyHolder: '留空用服务端默认 Key' }

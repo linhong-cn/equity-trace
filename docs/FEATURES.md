@@ -35,11 +35,11 @@
 后端可为本地 Ollama 或 OpenAI 兼容 API（DeepSeek / OpenAI）：
 
 ```bash
-python3 research_full.py --ticker 09992 --llm --llm-backend ollama --llm-model qwen3.8:27b
+python3 research_full.py --ticker 09992 --llm --llm-backend ollama --llm-model qwen4-35b-a3b-dealign-q8
 python3 research_full.py --ticker 09992 --llm --llm-backend deepseek
 ```
 
-- Ollama 默认模型 `qwen3.8:27b`（可用环境变量 `OLLAMA_MODEL` 覆盖）；Prompt **只传文字化事实，不传数字**；LLM 输出若含数字或解析失败，自动回退到确定性模板并写审计；
+- Ollama 默认模型 `qwen4-35b-a3b-dealign-q8`（可用环境变量 `OLLAMA_MODEL` 覆盖）；Prompt **只传文字化事实，不传数字**；LLM 输出若含数字或解析失败，自动回退到确定性模板并写审计；
 - Web 端选择 DeepSeek / OpenAI 兼容 / 自动时会出现 **API Key 输入框**（password 类型），模型、端点与输入框占位符随后端切换；密钥只随本次请求进入本地服务内存，不写入报告、缓存或 localStorage。DeepSeek 已在本地 `.env` 配置服务端默认 Key，页面可留空；鉴权失败时报告自动回退模板并写审计，更新 `.env` 后需重启容器。OpenAI 留空则回退到环境变量 `OPENAI_API_KEY`。
 - CLI 可用 `--llm-api-key` 覆盖环境变量（注意会留在 shell 历史中）；Ollama 后端会忽略密钥字段。
 
